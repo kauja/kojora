@@ -1,8 +1,8 @@
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, reason = "test fixtures fail immediately")]
 
 use kojora_agents::AgentProvider;
 use std::fs;
+use std::io;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -32,13 +32,14 @@ impl Drop for HeldRun {
 }
 
 #[test]
-fn codex_cli_excludes_profile_aliases_across_processes_and_preserves_exit_status() {
+fn codex_cli_excludes_profile_aliases_across_processes_and_preserves_exit_status() -> io::Result<()>
+{
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .map_err(io::Error::other)?
         .as_nanos();
     let path = std::env::temp_dir().join(format!("kojora-codex-{}-{unique}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&path)?;
     let root = TestRoot(path);
     let bin = root.0.join("bin");
     let workspace = root.0.join("workspace");
@@ -46,10 +47,10 @@ fn codex_cli_excludes_profile_aliases_across_processes_and_preserves_exit_status
     let first_profile = profiles.join("primary");
     let other_profile = profiles.join("separate");
     for path in [&bin, &workspace, &profiles, &first_profile, &other_profile] {
-        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(path)?;
     }
     let alias = root.0.join("alias");
-    symlink(&profiles, &alias).unwrap();
+    symlink(&profiles, &alias)?;
 
     let fake = bin.join("codex");
     fs::write(
@@ -78,9 +79,8 @@ if test "$1" = 'hold'; then
 fi
 printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "${CODEX_HOME##*/}"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
 
     let command = |profile: &std::path::Path, logs: &str, prompt: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kojora"));
@@ -100,8 +100,7 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n'
         child: command(&first_profile, "first-runs", "hold")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
+            .spawn()?,
         release: first_profile.join("release"),
     };
     let entered = first_profile.join("entered");
@@ -112,43 +111,33 @@ printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n'
         thread::sleep(Duration::from_millis(10));
     }
     assert!(entered.exists(), "the first provider must hold the lease");
-    let second = command(&alias.join("primary"), "duplicate-runs", "duplicate")
-        .output()
-        .unwrap();
+    let second = command(&alias.join("primary"), "duplicate-runs", "duplicate").output()?;
     assert_eq!(second.status.code(), Some(1));
     assert!(!root.0.join("duplicate-runs").exists());
 
-    let separate = command(&other_profile, "other-runs", "other profile")
-        .output()
-        .unwrap();
+    let separate = command(&other_profile, "other-runs", "other profile").output()?;
     assert!(separate.status.success());
-    let other = fs::read_dir(root.0.join("other-runs"))
-        .unwrap()
+    let other = fs::read_dir(root.0.join("other-runs"))?
         .next()
-        .unwrap()
-        .unwrap()
+        .ok_or_else(|| io::Error::other("Other Codex run directory is missing"))??
         .path();
-    let stdout = fs::read_to_string(other.join("stdout.log")).unwrap();
+    let stdout = fs::read_to_string(other.join("stdout.log"))?;
     assert_eq!(AgentProvider::Codex.extract_text(&stdout), "separate");
-    assert!(first.child.try_wait().unwrap().is_none());
+    assert!(first.child.try_wait()?.is_none());
 
-    fs::write(&first.release, "").unwrap();
-    assert_eq!(first.child.wait().unwrap().code(), Some(7));
-    let run = fs::read_dir(root.0.join("first-runs"))
-        .unwrap()
+    fs::write(&first.release, "")?;
+    assert_eq!(first.child.wait()?.code(), Some(7));
+    let run = fs::read_dir(root.0.join("first-runs"))?
         .next()
-        .unwrap()
-        .unwrap()
+        .ok_or_else(|| io::Error::other("First Codex run directory is missing"))??
         .path();
     assert_eq!(
-        fs::read_to_string(run.join("stderr.log")).unwrap(),
+        fs::read_to_string(run.join("stderr.log"))?,
         "mock provider failure\n"
     );
-    assert!(fs::read_to_string(run.join("events.jsonl"))
-        .unwrap()
-        .contains("\"exit_code\":7"));
+    assert!(fs::read_to_string(run.join("events.jsonl"))?.contains("\"exit_code\":7"));
     assert!(command(&first_profile, "later-runs", "lease released")
-        .status()
-        .unwrap()
+        .status()?
         .success());
+    Ok(())
 }
