@@ -10,6 +10,8 @@ use crate::{
     WORKTREE_PREVIEW_TIMEOUT,
 };
 use kojora_runtime::ProcessLimits;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,12 +21,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VERSION: u32 = 3;
 // A prompt byte may take up to six bytes when JSON escapes a control character.
 const MAX_REQUEST: usize = 6 * crate::MAX_PROMPT_BYTES + 64 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024 + 4096;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveTaskStatus {
@@ -135,8 +138,73 @@ fn decode_error(name: &str, message: String) -> io::Error {
     io::Error::new(kind, message)
 }
 
-/// A length-prefixed single JSON frame with explicit allocation limits.
-fn receive<T: DeserializeOwned>(stream: &mut UnixStream, limit: usize) -> io::Result<T> {
+struct DeadlineStream<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl<'a> DeadlineStream<'a> {
+    fn new(stream: &'a mut UnixStream, timeout: Duration) -> io::Result<Self> {
+        // A connection serves one request. All waiting goes through poll.
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            deadline: Instant::now() + timeout,
+        })
+    }
+
+    fn transfer(
+        &mut self,
+        interest: PollFlags,
+        mut operation: impl FnMut(&mut UnixStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "worker IPC frame timed out",
+                ));
+            }
+            let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+            let mut fds = [PollFd::new(&*self.stream, interest)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) if Instant::now() >= self.deadline => continue,
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            }
+            match operation(self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.transfer(PollFlags::IN, |stream| stream.read(buffer))
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.transfer(PollFlags::OUT, |stream| stream.write(buffer))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// A length-prefixed single JSON frame with allocation and transfer limits.
+fn receive<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<T> {
+    let mut stream = DeadlineStream::new(stream, timeout)?;
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
@@ -162,6 +230,7 @@ fn transmit<T: Serialize>(stream: &mut UnixStream, message: &T, max: usize) -> i
     }
     let length = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC frame too large"))?;
+    let mut stream = DeadlineStream::new(stream, FRAME_TIMEOUT)?;
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(&bytes)?;
     Ok(())
@@ -313,9 +382,7 @@ fn serve_one(
     checks: &CheckQueue,
     preview: &mut Option<thread::JoinHandle<()>>,
 ) -> io::Result<bool> {
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let request: Request = receive(&mut stream, MAX_REQUEST)?;
+    let request: Request = receive(&mut stream, MAX_REQUEST, FRAME_TIMEOUT)?;
 
     if preview
         .as_ref()
@@ -566,15 +633,13 @@ impl WorkerClient {
 
     fn request(&self, request: Request) -> io::Result<Response> {
         let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
         let reply_timeout = if matches!(request, Request::Diff { .. }) {
-            WORKTREE_PREVIEW_TIMEOUT + Duration::from_secs(3)
+            WORKTREE_PREVIEW_TIMEOUT + FRAME_TIMEOUT
         } else {
-            Duration::from_secs(3)
+            FRAME_TIMEOUT
         };
-        stream.set_read_timeout(Some(reply_timeout))?;
         transmit(&mut stream, &request, MAX_REQUEST)?;
-        match receive(&mut stream, MAX_RESPONSE)? {
+        match receive(&mut stream, MAX_RESPONSE, reply_timeout)? {
             Response::Error { kind, message } => Err(decode_error(&kind, message)),
             other => Ok(other),
         }
@@ -1517,7 +1582,9 @@ mod tests {
                 server,
                 Err(io::Error::new(expected, "fixture error"))
             )?);
-            let Response::Error { kind, message } = receive(&mut client, MAX_RESPONSE)? else {
+            let Response::Error { kind, message } =
+                receive(&mut client, MAX_RESPONSE, FRAME_TIMEOUT)?
+            else {
                 return Err(io::Error::other("worker did not send an error response"));
             };
             assert_eq!(kind, tag);
@@ -1529,6 +1596,36 @@ mod tests {
         let decoded = decode_error("future_kind", "detail from newer worker".to_owned());
         assert_eq!(decoded.kind(), io::ErrorKind::Other);
         assert_eq!(decoded.to_string(), "detail from newer worker");
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_frame_reports_a_typed_timeout() -> io::Result<()> {
+        let (mut receiver, mut sender) = UnixStream::pair()?;
+        sender.write_all(&4_u32.to_be_bytes())?;
+        sender.write_all(b"n")?;
+
+        let result =
+            receive::<serde_json::Value>(&mut receiver, MAX_REQUEST, Duration::from_millis(30));
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn expired_frame_deadline_prevents_further_socket_io() -> io::Result<()> {
+        let (mut socket, mut peer) = UnixStream::pair()?;
+        peer.write_all(b"ready")?;
+        let mut stream = DeadlineStream::new(&mut socket, Duration::ZERO)?;
+
+        for result in [stream.read(&mut [0]), stream.write(b"reply")] {
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                Some(io::ErrorKind::TimedOut)
+            );
+        }
         Ok(())
     }
 
