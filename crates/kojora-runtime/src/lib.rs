@@ -596,10 +596,11 @@ fn create_run_dir(root: &Path) -> io::Result<PathBuf> {
         .as_nanos();
     for number in 0..16 {
         let dir = root.join(format!("{now}-{}-{number}", std::process::id()));
-        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&dir) {
+        let created = DirBuilder::new().mode(0o700).create(&dir);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&dir);
+        match created {
             Ok(()) => return Ok(dir),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),

@@ -7,7 +7,7 @@ use kojora_runtime::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -424,10 +424,11 @@ impl CheckQueue {
         }
         // Do not follow an attacker-supplied symlink or change an existing
         // directory's permissions. The parent is the Studio-owned 0700 root.
-        let mut builder = DirBuilder::new();
         #[cfg(unix)]
-        builder.mode(0o700);
-        match builder.create(&root) {
+        let created = fs::DirBuilder::new().mode(0o700).create(&root);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&root);
+        match created {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
