@@ -994,11 +994,12 @@ fn execute_job(
         let timed_out = watcher
             .join()
             .map_err(|_| io::Error::other("check timeout watcher panicked"))?;
-        outcome.map(|result| (result, timed_out))
+        Ok((outcome, timed_out))
     });
 
+    const TIMEOUT_MESSAGE: &str = "check exceeded wall-clock timeout";
     let (status, error, run_dir) = match outcome {
-        Ok((result, timed_out)) => {
+        Ok((Ok(result), timed_out)) => {
             let status = if timed_out || result.cancelled {
                 CheckStatus::Cancelled
             } else if result.success {
@@ -1006,14 +1007,15 @@ fn execute_job(
             } else {
                 CheckStatus::Failed
             };
-            let reason = if timed_out {
-                Some("check exceeded wall-clock timeout".to_owned())
-            } else {
-                None
-            };
+            let reason = timed_out.then(|| TIMEOUT_MESSAGE.to_owned());
             (status, reason, Some(result.run_dir))
         }
-        Err(error) => (CheckStatus::Failed, Some(error.to_string()), None),
+        Ok((Err(error), true)) if error.kind() == io::ErrorKind::Interrupted => (
+            CheckStatus::Cancelled,
+            Some(TIMEOUT_MESSAGE.to_owned()),
+            None,
+        ),
+        Ok((Err(error), _)) | Err(error) => (CheckStatus::Failed, Some(error.to_string()), None),
     };
     if let Ok(mut state) = shared.lock() {
         finish_check(root, &mut state, job.id, status, error, run_dir);
@@ -1378,6 +1380,46 @@ mod tests {
         );
         drop(checks);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn timeout_before_command_start_is_recorded_as_cancelled() -> io::Result<()> {
+        let (root, mut policy, worktree) = setup()?;
+        policy.timeout_secs = 1;
+        let runner: Arc<CheckRunner> = Arc::new(|workspace, log_root, _, token, _| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !token.is_cancelled() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            LocalExecutor::default().run_isolated_cancellable(
+                &RunSpec {
+                    program: log_root.join("never-started").into_os_string(),
+                    args: Vec::new(),
+                    cwd: workspace.to_owned(),
+                    log_root: log_root.to_owned(),
+                },
+                &[],
+                token,
+            )
+        });
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while checks.pending_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let records = checks.snapshot()?;
+        let logs_created = root.join("checks/runs").exists();
+        drop(checks);
+        fs::remove_dir_all(root)?;
+        assert_eq!(records[0].status, CheckStatus::Cancelled);
+        assert_eq!(
+            records[0].error.as_deref(),
+            Some("check exceeded wall-clock timeout")
+        );
+        assert!(!logs_created);
+        Ok(())
     }
 
     #[test]

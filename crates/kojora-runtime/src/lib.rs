@@ -205,6 +205,17 @@ impl LocalExecutor<'_> {
         limits: ProcessLimits,
     ) -> io::Result<RunOutcome> {
         limits.validate()?;
+        let check_cancellation = || {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "command cancelled before launch",
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancellation()?;
         let history = self.log_history.unwrap_or(&spec.log_root);
         let (run_dir, mut events, _reservation) =
             log_history::reserve_run(history, &spec.log_root)?;
@@ -253,6 +264,8 @@ impl LocalExecutor<'_> {
                 let stderr_thread = thread::Builder::new()
                     .name("kojora-stderr".into())
                     .spawn_scoped(scope, move || drain_when_ready(stderr_rx, stderr_log))?;
+                // Log admission and drain setup can take time after the initial check.
+                check_cancellation()?;
                 let child = command.spawn()?;
                 Ok((child, stdout_thread, stderr_thread))
             })();
@@ -809,6 +822,27 @@ mod tests {
             b"missing:present"
         );
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_cancelled_run_does_not_create_logs_or_try_to_launch() -> io::Result<()> {
+        let root = test_root("cancel-before-launch")?;
+        let mut request = request(&root, "")?;
+        request.program = root.join("never-started").into_os_string();
+        let token = CancellationToken::default();
+        token.cancel();
+
+        let result = LocalExecutor::default().run_isolated_cancellable(&request, &[], &token);
+        let logs_created = root.exists();
+        if logs_created {
+            fs::remove_dir_all(root)?;
+        }
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert!(!logs_created);
         Ok(())
     }
 
