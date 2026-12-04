@@ -899,7 +899,10 @@ fn run_git_limited_with_limit(
     deadline: Instant,
 ) -> io::Result<String> {
     let mut command = git_command(worktree);
-    command.args(args);
+    // Both status and diff can refresh the index as a side effect.
+    command
+        .args(["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"])
+        .args(args);
     let mut data = capture_preview(command, limit, deadline)?;
     let truncated = data.len() > limit;
     data.truncate(limit);
@@ -1802,6 +1805,7 @@ mod tests {
         };
         fs::create_dir(&project)?;
         fs::write(project.join("file.txt"), "initial\n")?;
+        fs::write(project.join("unchanged.txt"), "unchanged\n")?;
         commit_checkout_fixture(&project)?;
         let studio_root = root.join("state");
         let state_root = studio_root.clone();
@@ -1853,13 +1857,23 @@ mod tests {
             .as_ref()
             .ok_or_else(|| io::Error::other("edit worktree is missing"))?;
         assert_eq!(fs::read_to_string(worktree.join("file.txt"))?, "changed\n");
+        // A content-identical file with a stale timestamp triggers Git's optional index refresh.
+        OpenOptions::new()
+            .write(true)
+            .open(worktree.join("unchanged.txt"))?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))?;
+        let index = project.join(format!(".git/worktrees/task-{task}/index"));
+        let before_preview = fs::read(&index)?;
         assert!(studio.read_worktree_diff(task)?.contains("+changed"));
+        let index_preserved = before_preview == fs::read(index)?;
         drop(studio);
         let _ = git_command(&project)
             .args(["worktree", "remove", "--force"])
             .arg(worktree)
             .status();
-        fs::remove_dir_all(root)
+        fs::remove_dir_all(root)?;
+        assert!(index_preserved, "worktree preview rewrote the Git index");
+        Ok(())
     }
 
     #[test]
