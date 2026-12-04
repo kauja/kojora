@@ -5,10 +5,7 @@
 #![cfg(unix)]
 
 use crate::checks::{CheckKind, CheckPolicy, CheckQueue, CheckRecord, HookPhase};
-use crate::{
-    AgentMode, AgentOutput, AgentProvider, Studio, StudioState, TaskStatus,
-    WORKTREE_PREVIEW_TIMEOUT,
-};
+use crate::{AgentMode, AgentOutput, AgentProvider, Studio, StudioState, WORKTREE_PREVIEW_TIMEOUT};
 use kojora_runtime::ProcessLimits;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
@@ -286,29 +283,9 @@ fn dispatch(
             hook,
             kind,
         } => {
-            let state = studio.snapshot()?;
-            let task = state
-                .tasks
-                .iter()
-                .find(|t| t.id == task_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task does not exist"))?;
-            if task.mode != AgentMode::EditWorktree || task.status == TaskStatus::Running {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "checks require a completed editable task worktree",
-                ));
-            }
-            let run = state
-                .runs
-                .iter()
-                .find(|r| r.task_id == task_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run missing"))?;
-            let workspace = run
-                .worktree_dir
-                .as_ref()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task has no worktree"))?;
+            let workspace = studio.completed_edit_worktree(task_id)?;
             (
-                Response::Id(checks.enqueue(task_id, hook, kind, workspace)?),
+                Response::Id(checks.enqueue(task_id, hook, kind, &workspace)?),
                 false,
             )
         }

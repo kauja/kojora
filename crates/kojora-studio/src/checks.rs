@@ -299,18 +299,7 @@ fn validate_worktree(root: &Path, task_id: u64, workspace: &Path) -> io::Result<
         .parent()
         .ok_or_else(|| io::Error::other("check root has no parent"))?
         .join("worktrees");
-    let expected = worktrees.join(format!("task-{task_id}"));
-    let actual = fs::canonicalize(workspace)?;
-    if !fs::symlink_metadata(&worktrees)?.file_type().is_dir()
-        || !fs::symlink_metadata(&expected)?.file_type().is_dir()
-        || fs::canonicalize(&expected)? != actual
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "check must use the task's own detached Git worktree",
-        ));
-    }
-    Ok(actual)
+    crate::validate_task_worktree(&worktrees, task_id, workspace)
 }
 
 fn restore_queued_job(
@@ -319,17 +308,8 @@ fn restore_queued_job(
     identity: &WorktreeIdentity,
     state: Option<&crate::StudioState>,
 ) -> Option<Job> {
-    let state = state?;
-    let task = state.tasks.iter().find(|task| {
-        task.id == record.task_id
-            && task.mode == crate::AgentMode::EditWorktree
-            && task.status != crate::TaskStatus::Running
-    })?;
-    let run = state
-        .runs
-        .iter()
-        .find(|run| run.id == task.run_id && run.task_id == task.id)?;
-    let workspace = validate_worktree(root, task.id, run.worktree_dir.as_deref()?).ok()?;
+    let recorded = state?.completed_edit_worktree(record.task_id).ok()?;
+    let workspace = validate_worktree(root, record.task_id, recorded).ok()?;
     let job = Job::open(record.id, workspace).ok()?;
     (job.identity().as_ref()? == identity).then_some(job)
 }
