@@ -10,6 +10,8 @@ use crate::{
     WORKTREE_PREVIEW_TIMEOUT,
 };
 use kojora_runtime::ProcessLimits;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -142,48 +144,57 @@ struct DeadlineStream<'a> {
 }
 
 impl<'a> DeadlineStream<'a> {
-    fn new(stream: &'a mut UnixStream, timeout: Duration) -> Self {
-        Self {
+    fn new(stream: &'a mut UnixStream, timeout: Duration) -> io::Result<Self> {
+        // A connection serves one request. All waiting goes through poll.
+        stream.set_nonblocking(true)?;
+        Ok(Self {
             stream,
             deadline: Instant::now() + timeout,
-        }
+        })
     }
 
-    fn remaining(&self) -> io::Result<Duration> {
-        self.deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(frame_timeout)
+    fn transfer(
+        &mut self,
+        interest: PollFlags,
+        mut operation: impl FnMut(&mut UnixStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "worker IPC frame timed out",
+                ));
+            }
+            let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+            let mut fds = [PollFd::new(&*self.stream, interest)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(Errno::INTR) => continue,
+                Ok(_) if Instant::now() >= self.deadline => continue,
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            }
+            match operation(self.stream) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
     }
 }
 
 impl Read for DeadlineStream<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining()?))?;
-        self.stream.read(buffer).map_err(normalize_frame_error)
+        self.transfer(PollFlags::IN, |stream| stream.read(buffer))
     }
 }
 
 impl Write for DeadlineStream<'_> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buffer).map_err(normalize_frame_error)
+        self.transfer(PollFlags::OUT, |stream| stream.write(buffer))
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.stream.flush()
-    }
-}
-
-fn frame_timeout() -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, "worker IPC frame timed out")
-}
-
-fn normalize_frame_error(error: io::Error) -> io::Error {
-    match error.kind() {
-        // A blocking Unix socket may report a timeout as WouldBlock.
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => frame_timeout(),
-        _ => error,
     }
 }
 
@@ -193,7 +204,7 @@ fn receive<T: DeserializeOwned>(
     limit: usize,
     timeout: Duration,
 ) -> io::Result<T> {
-    let mut stream = DeadlineStream::new(stream, timeout);
+    let mut stream = DeadlineStream::new(stream, timeout)?;
     let mut header = [0u8; 4];
     stream.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
@@ -219,7 +230,7 @@ fn transmit<T: Serialize>(stream: &mut UnixStream, message: &T, max: usize) -> i
     }
     let length = u32::try_from(bytes.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "IPC frame too large"))?;
-    let mut stream = DeadlineStream::new(stream, FRAME_TIMEOUT);
+    let mut stream = DeadlineStream::new(stream, FRAME_TIMEOUT)?;
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(&bytes)?;
     Ok(())
@@ -1607,7 +1618,7 @@ mod tests {
     fn expired_frame_deadline_prevents_further_socket_io() -> io::Result<()> {
         let (mut socket, mut peer) = UnixStream::pair()?;
         peer.write_all(b"ready")?;
-        let mut stream = DeadlineStream::new(&mut socket, Duration::ZERO);
+        let mut stream = DeadlineStream::new(&mut socket, Duration::ZERO)?;
 
         for result in [stream.read(&mut [0]), stream.write(b"reply")] {
             assert_eq!(
