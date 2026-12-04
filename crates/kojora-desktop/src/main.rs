@@ -8,7 +8,7 @@ mod overview;
 use actions::{ActionOutcome, Actions};
 use eframe::egui;
 use kojora_studio::{
-    checks::{CheckKind, HookPhase},
+    checks::{CheckKind, CheckStatus, HookPhase},
     default_data_dir,
     worker::{StudioConnection, WorkerStatus},
     AgentMode, AgentOutput, AgentProvider, StudioState, TaskRecord, TaskStatus,
@@ -530,13 +530,9 @@ impl DesktopApp {
         provider: AgentProvider,
         area: OutputArea,
     ) -> Option<&io::Result<AgentOutput>> {
-        let complete = matches!(
-            task.status,
-            TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
-        );
         self.outputs.get(
             OutputSource::Agent(task.id, provider),
-            complete,
+            task_output_is_complete(task.status),
             Instant::now(),
             area,
         )
@@ -561,6 +557,7 @@ impl DesktopApp {
         };
         ui.strong(format!("Task #{}", task.id));
         status_label(ui, task.status);
+        let mut selected_check = None;
         if let Some(run) = state.runs.iter().find(|run| run.id == task.run_id) {
             ui.add_space(8.0);
             egui::Grid::new("run_metadata")
@@ -640,10 +637,10 @@ impl DesktopApp {
                             );
                         }
                         if let InspectorOutput::Check(check_id) = self.inspector_output {
-                            if !checks
+                            selected_check = checks
                                 .iter()
-                                .any(|r| r.id == check_id && r.task_id == task_id)
-                            {
+                                .find(|check| check.id == check_id && check.task_id == task_id);
+                            if selected_check.is_none() {
                                 self.inspector_output = InspectorOutput::Agent;
                             }
                         }
@@ -700,9 +697,15 @@ impl DesktopApp {
         ui.separator();
 
         let output_result = if let InspectorOutput::Check(check_id) = self.inspector_output {
+            let complete = selected_check.is_some_and(|check| {
+                matches!(
+                    check.status,
+                    CheckStatus::Succeeded | CheckStatus::Failed | CheckStatus::Cancelled
+                )
+            });
             self.outputs.get(
                 OutputSource::CheckLog(check_id, self.show_stderr),
-                false,
+                complete,
                 Instant::now(),
                 OutputArea::Inspector,
             )
@@ -716,7 +719,7 @@ impl DesktopApp {
         } else {
             self.outputs.get(
                 OutputSource::TaskLog(task_id, self.show_stderr),
-                false,
+                task_output_is_complete(task.status),
                 Instant::now(),
                 OutputArea::Inspector,
             )
@@ -1052,6 +1055,13 @@ fn install_cjk_fallback(ctx: &egui::Context) {
     }
 }
 
+fn task_output_is_complete(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
+    )
+}
+
 fn status_label(ui: &mut egui::Ui, status: TaskStatus) {
     let color = match status {
         TaskStatus::Succeeded => COLOR_SUCCESS,
@@ -1151,10 +1161,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
 
-    #[test]
-    fn inspector_shows_check_fetch_failure_without_losing_the_selected_task() {
-        let mut app = DesktopApp::new(LaunchTarget::Worker(PathBuf::new()));
-        app.select_task(Some(1));
+    pub(super) fn edit_inspector_fixture() -> (WorkerStatus, StudioState) {
         let status = WorkerStatus {
             protocol: 3,
             pid: std::process::id(),
@@ -1196,6 +1203,14 @@ mod tests {
             }],
             ..StudioState::default()
         };
+        (status, state)
+    }
+
+    #[test]
+    fn inspector_shows_check_fetch_failure_without_losing_the_selected_task() {
+        let mut app = DesktopApp::new(LaunchTarget::Worker(PathBuf::new()));
+        app.select_task(Some(1));
+        let (status, state) = edit_inspector_fixture();
         let view = StudioOverview::from_snapshot(
             status,
             state,

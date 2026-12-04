@@ -177,6 +177,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inspector_requests_final_output_only_for_confirmed_completions() {
+        use crate::{DesktopApp, InspectorOutput, LaunchTarget, StudioOverview, TaskStatus};
+        use kojora_studio::checks::{CheckKind, CheckRecord, CheckStatus, HookPhase};
+
+        let (status, state) = crate::tests::edit_inspector_fixture();
+        let mut view = StudioOverview {
+            status,
+            state,
+            checks: None,
+        };
+        let mut app = DesktopApp::new(LaunchTarget::Worker(Default::default()));
+        app.select_task(Some(1));
+        let context = egui::Context::default();
+        let render = |app: &mut DesktopApp, view: &StudioOverview| {
+            app.outputs.start_frame(Instant::now());
+            let _ = context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.inspector(ui, view));
+            });
+        };
+
+        app.inspector_output = InspectorOutput::Check(7);
+        for (status, complete) in [
+            (CheckStatus::Queued, false),
+            (CheckStatus::Running, false),
+            (CheckStatus::Interrupted, false),
+            (CheckStatus::Succeeded, true),
+            (CheckStatus::Failed, true),
+            (CheckStatus::Cancelled, true),
+        ] {
+            view.checks = Some(Ok(vec![CheckRecord {
+                id: 7,
+                task_id: 1,
+                hook: HookPhase::Manual,
+                kind: CheckKind::RustFmt,
+                status,
+                created_ms: 0,
+                finished_ms: (!matches!(status, CheckStatus::Queued | CheckStatus::Running))
+                    .then_some(1),
+                run_dir: None,
+                error: None,
+            }]));
+            render(&mut app, &view);
+            assert!(
+                app.outputs.next.is_some_and(|(_, request)| {
+                    request.source == OutputSource::CheckLog(7, false)
+                        && request.complete == complete
+                }),
+                "incorrect read for check status {status:?}"
+            );
+        }
+
+        app.inspector_output = InspectorOutput::Agent;
+        app.show_stderr = true;
+        for (status, complete) in [
+            (TaskStatus::Running, false),
+            (TaskStatus::Interrupted, false),
+            (TaskStatus::Succeeded, true),
+            (TaskStatus::Failed, true),
+            (TaskStatus::Cancelled, true),
+        ] {
+            view.state.tasks[0].status = status;
+            render(&mut app, &view);
+            assert!(
+                app.outputs.next.is_some_and(|(_, request)| {
+                    request.source == OutputSource::TaskLog(1, true) && request.complete == complete
+                }),
+                "incorrect read for task status {status:?}"
+            );
+        }
+    }
+
+    #[test]
     fn newest_visible_conversation_is_loaded_before_older_history() {
         let mut output = OutputReads::default();
         let older = OutputSource::Agent(1, AgentProvider::Codex);
