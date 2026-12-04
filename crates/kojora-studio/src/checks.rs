@@ -879,7 +879,7 @@ fn execute_job(
 ) {
     // Common admission gate: once claimed, no new agent may launch until
     // check completion. While agents are active, keep this check queued.
-    let _permit = if let Some(try_claim) = admission {
+    let permit = if let Some(try_claim) = admission {
         loop {
             let claim = try_claim();
             if queue_is_closed(shutdown) {
@@ -941,6 +941,7 @@ fn execute_job(
             Some(format!("could not record running check ({error})")),
             None,
         );
+        drop(permit);
         return;
     }
     *guard = proposed;
@@ -1006,6 +1007,8 @@ fn execute_job(
     };
     if let Ok(mut state) = shared.lock() {
         finish_check(root, &mut state, job.id, status, error, run_dir);
+        // Keep the journal locked until the finished check releases its slot.
+        drop(permit);
     }
 }
 
@@ -2180,6 +2183,90 @@ mod tests {
         drop(checks);
         drop(studio);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn completed_check_is_visible_only_after_releasing_admission() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let checks_root = root.join("checks");
+        let studio = Arc::new(crate::Studio::open(&root)?);
+        let for_admission = Arc::clone(&studio);
+        let (started, ready) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&release);
+        let runner: Arc<CheckRunner> = Arc::new(move |_, log_root, _, token, _| {
+            started.send(()).map_err(io::Error::other)?;
+            while !gate.load(Ordering::Acquire) && !token.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(RunOutcome {
+                run_dir: log_root.to_owned(),
+                success: true,
+                cancelled: false,
+                exit_code: Some(0),
+                duration: Duration::ZERO,
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+            })
+        });
+        let checks = CheckQueue::open_with_runner_and_admission(
+            &checks_root,
+            policy,
+            runner,
+            Some(Arc::new(move || for_admission.try_acquire_check_slot())),
+            None,
+        )?;
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+        ready
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(io::Error::other)?;
+
+        // Keep the permit's scheduler lock busy until the terminal record is written.
+        let held = studio.scheduler.lock().map_err(crate::lock_error)?;
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let persisted = loop {
+            let journal: CheckJournal =
+                serde_json::from_slice(&fs::read(checks_root.join("checks.json"))?)?;
+            if journal.records[0].status == CheckStatus::Succeeded {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let (polling, polled) = mpsc::channel();
+        let (sending, received) = mpsc::channel();
+        let (poll_started, early) = thread::scope(|scope| -> io::Result<_> {
+            let queue = &checks;
+            let read = scope.spawn(move || -> io::Result<()> {
+                polling.send(()).map_err(io::Error::other)?;
+                sending.send(queue.snapshot()).map_err(io::Error::other)
+            });
+            let poll_started = polled.recv_timeout(Duration::from_secs(2));
+            let early = received.recv_timeout(Duration::from_millis(200));
+            drop(held);
+            read.join()
+                .map_err(|_| io::Error::other("snapshot thread panicked"))??;
+            Ok((poll_started, early))
+        })?;
+        let final_records = checks.snapshot()?;
+        let slot_available = studio.try_acquire_check_slot()?.is_some();
+        drop(checks);
+        drop(studio);
+        fs::remove_dir_all(root)?;
+
+        poll_started.map_err(io::Error::other)?;
+        assert!(persisted, "the worker did not persist the finished check");
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "check status became visible while its permit was held"
+        );
+        assert_eq!(final_records[0].status, CheckStatus::Succeeded);
+        assert!(slot_available);
+        Ok(())
     }
 
     #[test]
