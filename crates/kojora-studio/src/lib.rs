@@ -221,6 +221,10 @@ fn adapter_for(provider: AgentProvider, mode: AgentMode) -> io::Result<&'static 
 fn local_runner(limits: Option<ProcessLimits>) -> Arc<AgentRunner> {
     Arc::new(move |bot, prompt, log_root, mode, cancellation| {
         let adapter = adapter_for(bot.provider, mode)?;
+        let history = log_root.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "task log history is missing")
+        })?;
+        let executor = LocalExecutor::with_log_history(history);
         let request = AgentRequest {
             prompt,
             workspace: &bot.workspace,
@@ -228,14 +232,10 @@ fn local_runner(limits: Option<ProcessLimits>) -> Arc<AgentRunner> {
             log_root,
         };
         match limits {
-            Some(limits) => run_agent_cancellable_limited(
-                adapter,
-                &LocalExecutor,
-                &request,
-                cancellation,
-                limits,
-            ),
-            None => run_agent_cancellable(adapter, &LocalExecutor, &request, cancellation),
+            Some(limits) => {
+                run_agent_cancellable_limited(adapter, &executor, &request, cancellation, limits)
+            }
+            None => run_agent_cancellable(adapter, &executor, &request, cancellation),
         }
     })
 }

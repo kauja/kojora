@@ -58,7 +58,7 @@ fn run(args: &[OsString]) -> Result<ExitCode, String> {
         cwd,
         log_root,
     };
-    let outcome = LocalExecutor
+    let outcome = LocalExecutor::default()
         .run(&spec)
         .map_err(|error| format!("could not execute command: {error}"))?;
     eprintln!("run directory: {}", outcome.run_dir.display());
@@ -128,7 +128,7 @@ fn agent(args: &[OsString]) -> Result<ExitCode, String> {
 
     let outcome = run_agent(
         provider.inspect_adapter(),
-        &LocalExecutor,
+        &LocalExecutor::default(),
         &AgentRequest {
             prompt,
             workspace: &cwd,

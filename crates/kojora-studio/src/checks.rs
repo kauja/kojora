@@ -995,9 +995,11 @@ fn execute_builtin(
     policy: &CheckPolicy,
 ) -> io::Result<RunOutcome> {
     let (program, args) = kind.command();
-    let target_dir = log_root
+    let history = log_root
         .parent()
-        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid check log path"))?;
+    let target_dir = history
+        .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid check path"))?
         .join("target");
     fs::create_dir_all(&target_dir)?;
@@ -1016,7 +1018,7 @@ fn execute_builtin(
             (OsString::from("CARGO_TERM_COLOR"), OsString::from("never")),
         ])
         .collect::<Vec<_>>();
-    LocalExecutor.run_isolated_limited(
+    LocalExecutor::with_log_history(history).run_isolated_limited(
         &RunSpec {
             program: OsString::from(program),
             args: args.iter().map(|arg| OsString::from(*arg)).collect(),

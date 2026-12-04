@@ -72,7 +72,7 @@ fn signed_in_provider_reads_an_isolated_fixture() -> io::Result<()> {
     });
     let outcome = run_agent_cancellable(
         provider.inspect_adapter(),
-        &LocalExecutor,
+        &LocalExecutor::default(),
         &AgentRequest {
             prompt:
                 "Read smoke-marker.txt in the current workspace and reply with its contents only.",
