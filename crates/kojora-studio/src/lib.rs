@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,6 +42,8 @@ const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_LOG_TAIL_BYTES: usize = 32 * 1024;
 const MAX_AGENT_LOG_SCAN_BYTES: usize = 256 * 1024;
 const WORKTREE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
+const CHECKOUT_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const CHECKOUT_PROBE_OUTPUT_LIMIT: usize = 64;
 
 /// This state file only holds metadata and user prompts, never credentials.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -845,11 +847,20 @@ fn create_detached_worktree(
     cancellation: &CancellationToken,
 ) -> io::Result<PathBuf> {
     let workspace = fs::canonicalize(workspace)?;
-    let output = git_command(&workspace)
-        .args(["rev-parse", "--is-inside-work-tree", "--show-prefix"])
-        .output()?;
-    let mut fields = output.stdout.splitn(2, |&byte| byte == b'\n');
-    if !output.status.success() || !matches!(fields.next(), Some(b"true" | b"true\r")) {
+    let mut probe = git_command(&workspace);
+    probe.args(["rev-parse", "--is-inside-work-tree", "--show-prefix"]);
+    let stdout = match capture_git_stdout(
+        probe,
+        CHECKOUT_PROBE_OUTPUT_LIMIT,
+        Instant::now() + CHECKOUT_PROBE_TIMEOUT,
+        Some(cancellation),
+    )? {
+        GitOutput::Exited { stdout, status } if status.success() => stdout,
+        GitOutput::Truncated(stdout) => stdout,
+        GitOutput::Exited { .. } => Vec::new(),
+    };
+    let mut fields = stdout.splitn(2, |&byte| byte == b'\n');
+    if !matches!(fields.next(), Some(b"true" | b"true\r")) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "workspace is not a Git checkout",
@@ -903,8 +914,11 @@ fn run_git_limited_with_limit(
     command
         .args(["--no-optional-locks", "-c", "diff.autoRefreshIndex=false"])
         .args(args);
-    let mut data = capture_preview(command, limit, deadline)?;
-    let truncated = data.len() > limit;
+    let (mut data, truncated) = match capture_git_stdout(command, limit, deadline, None)? {
+        GitOutput::Exited { stdout, status } if status.success() => (stdout, false),
+        GitOutput::Exited { .. } => return Err(io::Error::other("Git diff/status command failed")),
+        GitOutput::Truncated(stdout) => (stdout, true),
+    };
     data.truncate(limit);
     let mut result = String::from_utf8_lossy(&data).into_owned();
     if truncated {
@@ -913,25 +927,56 @@ fn run_git_limited_with_limit(
     Ok(result)
 }
 
-#[cfg(unix)]
-fn preview_time_left(deadline: Instant) -> io::Result<Duration> {
+enum GitOutput {
+    Exited { stdout: Vec<u8>, status: ExitStatus },
+    Truncated(Vec<u8>),
+}
+
+fn with_git_cleanup(
+    output: io::Result<GitOutput>,
+    cleanup: io::Result<()>,
+) -> io::Result<GitOutput> {
+    match (output, cleanup) {
+        (output, Ok(())) => output,
+        (Ok(_), Err(cleanup)) => Err(cleanup),
+        (Err(error), Err(cleanup)) => Err(io::Error::new(
+            error.kind(),
+            format!("{error}. Could not clean up Git ({cleanup})"),
+        )),
+    }
+}
+
+fn git_time_left(
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+) -> io::Result<Duration> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Git command cancelled",
+        ));
+    }
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Git worktree preview timed out"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Git command timed out"))
 }
 
 #[cfg(unix)]
-fn capture_preview(mut command: Command, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
+fn capture_git_stdout(
+    mut command: Command,
+    limit: usize,
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+) -> io::Result<GitOutput> {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     use rustix::io::Errno;
-    use rustix::process::{kill_process_group, Pid, Signal};
 
-    preview_time_left(deadline)?;
+    git_time_left(deadline, cancellation)?;
     let mut child = command.stdout(Stdio::piped()).process_group(0).spawn()?;
 
     let mut reaped = false;
-    let output = (|| -> io::Result<Vec<u8>> {
+    let output = (|| -> io::Result<GitOutput> {
         let mut reader = child
             .stdout
             .take()
@@ -941,14 +986,20 @@ fn capture_preview(mut command: Command, limit: usize, deadline: Instant) -> io:
         let capacity = limit + 1;
         while data.len() < capacity {
             // A Git helper can hold the pipe open without writing anything.
-            let timeout =
-                Timespec::try_from(preview_time_left(deadline)?).map_err(io::Error::other)?;
+            let remaining = git_time_left(deadline, cancellation)?;
+            let wait = if cancellation.is_some() {
+                remaining.min(Duration::from_millis(40))
+            } else {
+                remaining
+            };
+            let timeout = Timespec::try_from(wait).map_err(io::Error::other)?;
             let mut fds = [PollFd::new(&reader, PollFlags::IN)];
             match poll(&mut fds, Some(&timeout)) {
                 Ok(0) | Err(Errno::INTR) => continue,
                 Ok(_) => {}
                 Err(error) => return Err(error.into()),
             }
+            git_time_left(deadline, cancellation)?;
             let count = (capacity - data.len()).min(buffer.len());
             match reader.read(&mut buffer[..count]) {
                 Ok(0) => break,
@@ -959,33 +1010,49 @@ fn capture_preview(mut command: Command, limit: usize, deadline: Instant) -> io:
         }
         if data.len() <= limit {
             loop {
-                let remaining = preview_time_left(deadline)?;
+                let remaining = git_time_left(deadline, cancellation)?;
                 if let Some(status) = child.try_wait()? {
                     reaped = true;
-                    return if status.success() {
-                        Ok(data)
-                    } else {
-                        Err(io::Error::other("Git diff/status command failed"))
-                    };
+                    return Ok(GitOutput::Exited {
+                        stdout: data,
+                        status,
+                    });
                 }
                 thread::sleep(remaining.min(Duration::from_millis(10)));
             }
         }
-        Ok(data)
+        Ok(GitOutput::Truncated(data))
     })();
 
     // Kill only while we still own an unreaped child. Its process group
-    // includes helpers that may keep the preview output descriptor open.
-    if !reaped {
-        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-        let _ = child.kill();
-        let _ = child.wait();
+    // includes helpers that may keep the output descriptor open.
+    if reaped {
+        return output;
     }
-    output
+    let stopped = kojora_runtime::kill_child_group(&child);
+    let cleanup = match stopped {
+        Ok(()) => child.wait().map(drop),
+        Err(group_error) => match child.kill().and_then(|()| child.wait()) {
+            Ok(_) => Err(group_error),
+            Err(child_error) => Err(io::Error::new(
+                group_error.kind(),
+                format!(
+                    "could not stop the Git process group ({group_error}) or child ({child_error})"
+                ),
+            )),
+        },
+    };
+    with_git_cleanup(output, cleanup)
 }
 
 #[cfg(not(unix))]
-fn capture_preview(mut command: Command, limit: usize, _deadline: Instant) -> io::Result<Vec<u8>> {
+fn capture_git_stdout(
+    mut command: Command,
+    limit: usize,
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+) -> io::Result<GitOutput> {
+    git_time_left(deadline, cancellation)?;
     let mut child = command.stdout(Stdio::piped()).spawn()?;
     let output = (|| -> io::Result<Vec<u8>> {
         let stdout = child
@@ -999,20 +1066,25 @@ fn capture_preview(mut command: Command, limit: usize, _deadline: Instant) -> io
     let data = match output {
         Ok(data) => data,
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            return with_git_cleanup(
+                Err(error),
+                child.kill().and_then(|()| child.wait()).map(drop),
+            );
         }
     };
     let truncated = data.len() > limit;
     if truncated {
-        let _ = child.kill();
+        return with_git_cleanup(
+            Ok(GitOutput::Truncated(data)),
+            child.kill().and_then(|()| child.wait()).map(drop),
+        );
     }
     let status = child.wait()?;
-    if !truncated && !status.success() {
-        return Err(io::Error::other("Git diff/status command failed"));
-    }
-    Ok(data)
+    git_time_left(deadline, cancellation)?;
+    Ok(GitOutput::Exited {
+        stdout: data,
+        status,
+    })
 }
 
 fn tail_file(path: &Path, max_bytes: usize) -> io::Result<String> {
@@ -1567,7 +1639,12 @@ mod tests {
         command
             .current_dir(&root)
             .args(["-c", "(sleep 0.5; touch leaked) &"]);
-        let error = capture_preview(command, 32, Instant::now() + Duration::from_millis(100));
+        let error = capture_git_stdout(
+            command,
+            32,
+            Instant::now() + Duration::from_millis(100),
+            None,
+        );
         assert_eq!(
             error.err().map(|error| error.kind()),
             Some(io::ErrorKind::TimedOut)
@@ -1584,7 +1661,7 @@ mod tests {
         command.args(["-c", "exec >&-; sleep 2"]);
         let deadline = Instant::now() + Duration::from_millis(100);
         assert_eq!(
-            capture_preview(command, 32, deadline)
+            capture_git_stdout(command, 32, deadline, None)
                 .err()
                 .map(|error| error.kind()),
             Some(io::ErrorKind::TimedOut)
@@ -1795,6 +1872,39 @@ mod tests {
     }
 
     #[test]
+    fn git_checkout_probe_rejects_non_checkouts_and_nested_paths() -> io::Result<()> {
+        let root = temporary_root("invalid-checkout-probe")?;
+        let project = root.join("checkout");
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
+        let nested = project.join("nested".repeat(CHECKOUT_PROBE_OUTPUT_LIMIT / 6 + 1));
+        fs::create_dir(&nested)?;
+        let state = root.join("state");
+        fs::create_dir(&state)?;
+        let cancellation = CancellationToken::default();
+
+        let non_checkout = create_detached_worktree(&state, &root, 1, &cancellation);
+        let below_checkout = create_detached_worktree(&state, &nested, 2, &cancellation);
+        let worktrees_created = state.join("worktrees").exists();
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(
+            non_checkout.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            below_checkout
+                .err()
+                .map(|error| error.to_string())
+                .as_deref(),
+            Some("Bot workspace must be the root of its Git checkout")
+        );
+        assert!(!worktrees_created);
+        Ok(())
+    }
+
+    #[test]
     fn edit_mode_never_mutates_original_checkout() -> io::Result<()> {
         let root = temporary_root("worktree")?;
         // A Unix path can end with whitespace, including a newline.
@@ -1974,6 +2084,81 @@ mod tests {
             Some("Studio state and Git checkout must be separate")
         );
         assert!(state.runs[0].worktree_dir.is_none());
+        assert!(!worktrees_created);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_an_edit_stops_git_checkout_probe() -> io::Result<()> {
+        let root = temporary_root("cancel-checkout-probe")?;
+        let project = root.join("checkout");
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
+        let fifo = root.join("included-config");
+        assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+        assert!(git_command(&project)
+            .args(["config", "--local", "include.path"])
+            .arg(&fifo)
+            .status()?
+            .success());
+
+        let studio_root = root.join("state");
+        let studio = Studio::open_with_runner(
+            &studio_root,
+            Arc::new(|_, _, _, _, _| Err(io::Error::other("agent launched after cancellation"))),
+        )?;
+        let bot = studio.add_bot("Editor", project, root.join("profile"))?;
+        let ready = root.join("ready");
+        let mut writer = Command::new("sh")
+            .args([
+                "-c",
+                "exec 3>\"$1\" && : >\"$2\" && read -r line",
+                "config-writer",
+            ])
+            .arg(&fifo)
+            .arg(&ready)
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let cancelled = (|| -> io::Result<bool> {
+            let task = studio.submit_with_mode(bot, "Modify file", AgentMode::EditWorktree)?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !ready.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !ready.exists() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Git did not open the config",
+                ));
+            }
+            studio.cancel_task(task)?;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while studio.is_active() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(!studio.is_active())
+        })();
+        if writer.try_wait()?.is_none() {
+            writer.kill()?;
+            writer.wait()?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while studio.is_active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!studio.is_active());
+        let state = studio.snapshot()?;
+        let worktrees_created = studio_root.join("worktrees").exists();
+        drop(studio);
+        fs::remove_dir_all(root)?;
+
+        assert!(
+            cancelled?,
+            "cancellation waited for Git to finish reading its config"
+        );
+        assert_eq!(state.tasks[0].status, TaskStatus::Cancelled);
         assert!(!worktrees_created);
         Ok(())
     }
