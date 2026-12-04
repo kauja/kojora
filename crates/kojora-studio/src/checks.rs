@@ -1116,14 +1116,21 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     fn setup() -> (PathBuf, CheckPolicy, PathBuf) {
+        static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
-            "kojora-checks-{}-{}",
+            "kojora-checks-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
+        let created = fs::create_dir(&root);
+        assert!(
+            created.is_ok(),
+            "create check fixture {root:?}: {created:?}"
+        );
         let worktree = root.join("worktrees").join("task-1");
         fs::create_dir_all(&worktree).unwrap();
         #[cfg(unix)]
