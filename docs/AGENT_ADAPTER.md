@@ -54,6 +54,7 @@ workspace rejection in the private run log and propagates its exit status.
   environment. Login and credential storage are handled by the provider CLI.
 - The account directory must be a real private directory. The executor
   holds an exclusive lease through process exit and output collection.
+  A lease release error is reported with the log directory when the run completed.
   After a crash, remove a stale `.kojora-agent.lock` only after verifying
   that the original agent has stopped.
 - The Claude Code adapter uses `--restricted` and allows Read, Glob, and

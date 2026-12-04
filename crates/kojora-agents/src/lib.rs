@@ -342,7 +342,7 @@ fn run_agent_inner<A: AgentAdapter + ?Sized, E: IsolatedExecutor>(
     // Exclusive create provides a simple fail-closed per-profile admission lock.
     // A crash may leave the lock stale; the caller must verify no agent is
     // still running before removing a stale lock.
-    let _lease = ProfileLease::acquire(&profile)?;
+    let mut lease = ProfileLease::acquire(&profile)?;
 
     // Never inherit OAuth tokens, API keys, cloud credentials, or provider
     // settings from Kojora's parent process.
@@ -368,20 +368,30 @@ fn run_agent_inner<A: AgentAdapter + ?Sized, E: IsolatedExecutor>(
         log_root: request.log_root.to_owned(),
     };
 
-    if let Some(token) = cancellation {
-        if token.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "task cancelled before launch",
-            ));
-        }
-        if let Some(limits) = limits {
+    let outcome = match (cancellation, limits) {
+        (Some(token), _) if token.is_cancelled() => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "task cancelled before launch",
+        )),
+        (Some(token), Some(limits)) => {
             executor.run_isolated_limited(&spec, &child_environment, token, limits)
-        } else {
-            executor.run_isolated_cancellable(&spec, &child_environment, token)
         }
-    } else {
-        executor.run_isolated(&spec, &child_environment)
+        (Some(token), None) => executor.run_isolated_cancellable(&spec, &child_environment, token),
+        (None, _) => executor.run_isolated(&spec, &child_environment),
+    };
+    match (outcome, lease.release()) {
+        (outcome, Ok(())) => outcome,
+        (Ok(run), Err(cleanup)) => Err(io::Error::new(
+            cleanup.kind(),
+            format!(
+                "{cleanup} (agent exit code {:?}, run logs in {})",
+                run.exit_code,
+                run.run_dir.display()
+            ),
+        )),
+        (Err(error), Err(cleanup)) => {
+            Err(io::Error::new(error.kind(), format!("{error}. {cleanup}")))
+        }
     }
 }
 
@@ -410,7 +420,7 @@ fn verify_private_profile(path: &Path) -> io::Result<PathBuf> {
 }
 
 struct ProfileLease {
-    path: PathBuf,
+    path: Option<PathBuf>,
     _lock: File,
 }
 
@@ -422,24 +432,44 @@ impl ProfileLease {
         #[cfg(unix)]
         options.mode(0o600);
         let lock = options.open(&path)?;
-        Ok(Self { path, _lock: lock })
+        Ok(Self {
+            path: Some(path),
+            _lock: lock,
+        })
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        match self.remove_lock_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("could not release profile lease ({error})"),
+            )),
+        }
+    }
+
+    fn remove_lock_file(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let current = fs::symlink_metadata(path)?;
+            let acquired = self._lock.metadata()?;
+            if current.dev() != acquired.dev() || current.ino() != acquired.ino() {
+                return Ok(());
+            }
+        }
+        fs::remove_file(path)
     }
 }
 
 impl Drop for ProfileLease {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let (Ok(acquired), Ok(current)) =
-                (self._lock.metadata(), fs::symlink_metadata(&self.path))
-            else {
-                return;
-            };
-            if current.dev() != acquired.dev() || current.ino() != acquired.ino() {
-                return;
-            }
+        if let Err(error) = self.release() {
+            eprintln!("{error}");
         }
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -641,6 +671,78 @@ mod tests {
         );
         assert!(!profile.join(".kojora-agent.lock").exists());
         fs::remove_dir_all(profile)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reports_profile_lease_cleanup_errors_after_the_executor_returns() -> io::Result<()> {
+        struct MovingExecutor<'a> {
+            profile: &'a Path,
+            moved: &'a Path,
+            failure: Option<io::ErrorKind>,
+        }
+
+        impl IsolatedExecutor for MovingExecutor<'_> {
+            fn run_isolated(
+                &self,
+                spec: &RunSpec,
+                _environment: &[(OsString, OsString)],
+            ) -> io::Result<RunOutcome> {
+                fs::rename(self.profile, self.moved)?;
+                fs::write(self.profile, b"replacement file")?;
+                if let Some(kind) = self.failure {
+                    return Err(io::Error::new(kind, "executor failed"));
+                }
+                Ok(RunOutcome {
+                    run_dir: spec.log_root.join("fixture-run"),
+                    exit_code: Some(0),
+                    success: true,
+                    cancelled: false,
+                    duration: Duration::ZERO,
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                })
+            }
+        }
+
+        for (failure, expected_kind) in [
+            (None, io::ErrorKind::NotADirectory),
+            (Some(io::ErrorKind::BrokenPipe), io::ErrorKind::BrokenPipe),
+        ] {
+            let profile = test_profile("cleanup-failure")?;
+            let moved = profile.with_extension("moved");
+            let workspace = env::current_dir()?;
+            let result = run_agent(
+                &CodexExecAdapter,
+                &MovingExecutor {
+                    profile: &profile,
+                    moved: &moved,
+                    failure,
+                },
+                &AgentRequest {
+                    prompt: "Inspect the workspace",
+                    workspace: &workspace,
+                    profile_dir: &profile,
+                    log_root: &workspace.join("runs"),
+                },
+            );
+            let replacement = fs::read(&profile)?;
+            fs::remove_file(&profile)?;
+            fs::remove_dir_all(moved)?;
+
+            let error = result
+                .err()
+                .ok_or_else(|| io::Error::other("cleanup failure was hidden"))?;
+            assert_eq!(error.kind(), expected_kind);
+            assert_eq!(replacement, b"replacement file");
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("could not release profile lease"));
+            if failure.is_some() {
+                assert!(diagnostic.contains("executor failed"));
+            } else {
+                assert!(diagnostic.contains("fixture-run"));
+            }
+        }
         Ok(())
     }
 
