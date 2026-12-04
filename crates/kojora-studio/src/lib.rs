@@ -710,40 +710,59 @@ impl Studio {
     }
 
     fn read_task_log(&self, task_id: u64, stderr: bool, max_bytes: usize) -> io::Result<String> {
-        let known = self
-            .state
-            .lock()
-            .map_err(lock_error)?
-            .tasks
-            .iter()
-            .any(|task| task.id == task_id);
-        if !known {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "task not found"));
-        }
         let log_root = self.root.join("runs").join(format!("task-{task_id}"));
-        let entries = match fs::read_dir(&log_root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(String::new());
-            }
-            Err(error) => return Err(error),
+        let recorded = {
+            let state = self.state.lock().map_err(lock_error)?;
+            let task = state
+                .tasks
+                .iter()
+                .find(|task| task.id == task_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task not found"))?;
+            state
+                .runs
+                .iter()
+                .find(|run| run.id == task.run_id && run.task_id == task_id)
+                .and_then(|run| run.run_dir.as_ref())
+                .filter(|path| path.parent() == Some(&log_root) && path.file_name().is_some())
+                .cloned()
         };
-        let run_dir = entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                entry
-                    .file_type()
-                    .ok()
-                    .filter(|kind| kind.is_dir())
-                    .map(|_| entry.path())
-            })
-            .max();
-        let Some(run_dir) = run_dir else {
-            return Ok(String::new());
+        let run_dir = match recorded {
+            Some(path) => {
+                if !fs::symlink_metadata(&path)?.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "recorded run log path is not a directory",
+                    ));
+                }
+                path
+            }
+            // In-progress runs and older records may have no matching saved path.
+            None => {
+                let Some(path) = latest_log_directory(&log_root)? else {
+                    return Ok(String::new());
+                };
+                path
+            }
         };
         let filename = if stderr { "stderr.log" } else { "stdout.log" };
         tail_file(&run_dir.join(filename), max_bytes)
     }
+}
+
+fn latest_log_directory(log_root: &Path) -> io::Result<Option<PathBuf>> {
+    let entries = match fs::read_dir(log_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut latest = None;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            latest = latest.max(Some(entry.path()));
+        }
+    }
+    Ok(latest)
 }
 
 pub fn default_data_dir() -> io::Result<PathBuf> {
@@ -1497,6 +1516,43 @@ mod tests {
         assert_eq!(reopened.snapshot()?.tasks[0].status, TaskStatus::Succeeded);
         drop(reopened);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn completed_task_reads_its_recorded_run_after_restart() -> io::Result<()> {
+        let root = temporary_root("recorded-run-log")?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
+        let bot = studio.add_bot("Log fixture", root.join("workspace"), root.join("profile"))?;
+        let task = studio.submit(bot, "Original output")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while studio.is_active() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!studio.is_active());
+        drop(studio);
+
+        let task_logs = root.join("runs").join(format!("task-{task}"));
+        let unrelated = task_logs.join("zz-unrelated");
+        fs::create_dir(&unrelated)?;
+        fs::write(unrelated.join("stdout.log"), "unrelated output")?;
+
+        let reopened = Studio::open_with_runner(&root, fake_runner())?;
+        let raw = reopened.read_log_tail(task, false)?;
+        let agent = reopened
+            .read_agent_output(task, AgentProvider::Codex)?
+            .into_text();
+        fs::remove_dir_all(task_logs.join("fake-run"))?;
+        let missing = reopened.read_log_tail(task, false);
+        drop(reopened);
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(raw, "received: Original output");
+        assert_eq!(agent, raw);
+        assert_eq!(
+            missing.err().map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
     }
 
     #[test]
