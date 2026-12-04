@@ -1027,9 +1027,7 @@ fn read_state(root: &Path) -> io::Result<StudioState> {
             "studio state file must be private (mode 0600)",
         ));
     }
-    let bytes = fs::read(&path)?;
-    let state: StudioState = serde_json::from_slice(&bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let state: StudioState = metadata_file::read_json(File::open(&path)?, MAX_STATE_BYTES)?;
     if state.schema_version != SCHEMA_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
