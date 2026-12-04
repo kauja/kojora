@@ -1157,26 +1157,20 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn temporary_root(label: &str) -> PathBuf {
+    fn temporary_root(label: &str) -> io::Result<PathBuf> {
         let path = std::env::temp_dir().join(format!(
             "kojora-studio-{label}-{}-{}",
             std::process::id(),
-            unix_ms().unwrap()
+            unix_ms()?
         ));
-        fs::create_dir(&path).unwrap();
+        fs::create_dir(&path)?;
         #[cfg(unix)]
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        Ok(path)
     }
 
     fn fake_runner() -> Arc<AgentRunner> {
@@ -1196,8 +1190,8 @@ mod tests {
         })
     }
 
-    fn history_near_limit(root: &Path, margin_after_submit: usize) -> StudioState {
-        let now = unix_ms().unwrap();
+    fn history_near_limit(root: &Path, margin_after_submit: usize) -> io::Result<StudioState> {
+        let now = unix_ms()?;
         let mut state = StudioState {
             next_id: 5,
             ..StudioState::default()
@@ -1255,18 +1249,21 @@ mod tests {
             post_edit_checks: None,
             error: None,
         });
-        let remaining = MAX_STATE_BYTES as usize - serde_json::to_vec(&submitted).unwrap().len();
+        let remaining = MAX_STATE_BYTES as usize
+            - serde_json::to_vec(&submitted)
+                .map_err(io::Error::other)?
+                .len();
         // Pad the old metadata so a new Running record fits but its full outcome does not.
         state.runs[0].error = Some("x".repeat(remaining - margin_after_submit));
-        state
+        Ok(state)
     }
 
     #[test]
-    fn nearly_full_history_refuses_a_task_that_cannot_reserve_completion_space() {
-        let root = temporary_root("history-budget");
-        persist(&root, &history_near_limit(&root, 16)).unwrap();
+    fn nearly_full_history_refuses_a_task_that_cannot_reserve_completion_space() -> io::Result<()> {
+        let root = temporary_root("history-budget")?;
+        persist(&root, &history_near_limit(&root, 16)?)?;
 
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let submitted = studio.submit(1, "Next task");
         for _ in 0..200 {
             if !studio.is_active() {
@@ -1274,32 +1271,36 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let persisted = read_state(&root).unwrap();
+        let persisted = read_state(&root)?;
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
 
-        assert_eq!(submitted.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            submitted.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         assert_eq!(persisted.tasks.len(), 1);
         assert_eq!(persisted.tasks[0].prompt, "Historical task");
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn edit_reserves_post_edit_metadata_before_creating_a_worktree() {
-        let fixture = temporary_root("edit-history-budget");
+    fn edit_reserves_post_edit_metadata_before_creating_a_worktree() -> io::Result<()> {
+        let fixture = temporary_root("edit-history-budget")?;
         let root = fixture.join("state");
-        ensure_private_directory(&root).unwrap();
+        ensure_private_directory(&root)?;
         let project = fixture.join("project");
-        fs::create_dir(&project).unwrap();
-        fs::write(project.join("file.txt"), "initial\n").unwrap();
-        commit_checkout_fixture(&project);
-        let path_bytes = serde_json::to_vec(&root).unwrap().len() + 96;
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
+        let path_bytes = serde_json::to_vec(&root).map_err(io::Error::other)?.len() + 96;
         let margin = RUN_COMPLETION_FIELDS_BYTES + 2 * path_bytes + 48;
-        let mut history = history_near_limit(&root, margin);
+        let mut history = history_near_limit(&root, margin)?;
         history.bots[0].workspace = project;
-        persist(&root, &history).unwrap();
+        persist(&root, &history)?;
 
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let submitted = studio.submit_with_post_edit(
             1,
             "Next task",
@@ -1313,30 +1314,34 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!studio.is_active());
-        let persisted = read_state(&root).unwrap();
+        let persisted = read_state(&root)?;
         let orphaned_checkout = root.join("worktrees/task-5").exists();
         drop(studio);
-        fs::remove_dir_all(fixture).unwrap();
+        fs::remove_dir_all(fixture)?;
 
         assert!(
             submitted.is_err(),
             "admitted an edit without room for its worktree metadata: {:?}, orphaned checkout: {orphaned_checkout}",
             persisted.runs.last().and_then(|run| run.error.as_deref())
         );
-        assert_eq!(submitted.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            submitted.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
         assert_eq!(persisted.tasks.len(), 1);
         assert!(!orphaned_checkout);
+        Ok(())
     }
 
     #[test]
-    fn oversized_diagnostic_cannot_prevent_a_finished_task_from_being_saved() {
-        let root = temporary_root("history-diagnostic");
-        persist(&root, &history_near_limit(&root, 2048)).unwrap();
+    fn oversized_diagnostic_cannot_prevent_a_finished_task_from_being_saved() -> io::Result<()> {
+        let root = temporary_root("history-diagnostic")?;
+        persist(&root, &history_near_limit(&root, 2048)?)?;
         let runner: Arc<AgentRunner> =
             Arc::new(|_, _, _, _, _| Err(io::Error::other("large error ".repeat(4096))));
 
-        let studio = Studio::open_with_runner(&root, runner).unwrap();
-        let task_id = studio.submit(1, "Next task").unwrap();
+        let studio = Studio::open_with_runner(&root, runner)?;
+        let task_id = studio.submit(1, "Next task")?;
         for _ in 0..200 {
             if !studio.is_active() {
                 break;
@@ -1345,33 +1350,34 @@ mod tests {
         }
         assert!(!studio.is_active());
         assert!(studio.last_error().is_none());
-        let state = read_state(&root).unwrap();
+        let state = read_state(&root)?;
         assert_eq!(state.tasks[1].id, task_id);
         assert_eq!(state.tasks[1].status, TaskStatus::Failed);
         assert_eq!(state.runs[1].status, TaskStatus::Failed);
         assert!(state.runs[1]
             .error
             .as_deref()
-            .unwrap()
-            .contains("metadata is full"));
+            .is_some_and(|error| error.contains("metadata is full")));
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn preview_deadline_stops_git_helpers_even_after_the_leader_exits() {
-        let root = temporary_root("preview-deadline");
+    fn preview_deadline_stops_git_helpers_even_after_the_leader_exits() -> io::Result<()> {
+        let root = temporary_root("preview-deadline")?;
         let mut command = Command::new("sh");
         command
             .current_dir(&root)
             .args(["-c", "(sleep 0.5; touch leaked) &"]);
-        let error =
-            capture_preview(command, 32, Instant::now() + Duration::from_millis(100)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let error = capture_preview(command, 32, Instant::now() + Duration::from_millis(100));
+        assert_eq!(
+            error.err().map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
+        );
         thread::sleep(Duration::from_millis(600));
         assert!(!root.join("leaked").exists());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
@@ -1381,19 +1387,19 @@ mod tests {
         command.args(["-c", "exec >&-; sleep 2"]);
         let deadline = Instant::now() + Duration::from_millis(100);
         assert_eq!(
-            capture_preview(command, 32, deadline).unwrap_err().kind(),
-            io::ErrorKind::TimedOut
+            capture_preview(command, 32, deadline)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::TimedOut)
         );
     }
 
     #[test]
-    fn persists_bots_tasks_and_fake_agent_output() {
-        let root = temporary_root("persist");
-        let service = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        let bot = service
-            .add_bot("Test", root.join("workspace"), root.join("profile"))
-            .unwrap();
-        let task = service.submit(bot, "Inspect this crate").unwrap();
+    fn persists_bots_tasks_and_fake_agent_output() -> io::Result<()> {
+        let root = temporary_root("persist")?;
+        let service = Studio::open_with_runner(&root, fake_runner())?;
+        let bot = service.add_bot("Test", root.join("workspace"), root.join("profile"))?;
+        let task = service.submit(bot, "Inspect this crate")?;
         for _ in 0..100 {
             if !service.is_active() {
                 break;
@@ -1401,53 +1407,51 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!service.is_active());
-        let state = service.snapshot().unwrap();
+        let state = service.snapshot()?;
         assert_eq!(state.bots.len(), 1);
         assert_eq!(state.tasks.len(), 1);
         assert_eq!(state.tasks[0].status, TaskStatus::Succeeded);
         assert_eq!(state.runs.len(), 1);
         assert_ne!(state.runs[0].session_id, state.runs[0].id);
         assert_eq!(
-            service.read_log_tail(task, false).unwrap(),
+            service.read_log_tail(task, false)?,
             "received: Inspect this crate"
         );
         drop(service);
-        let reopened = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        assert_eq!(
-            reopened.snapshot().unwrap().tasks[0].status,
-            TaskStatus::Succeeded
-        );
+        let reopened = Studio::open_with_runner(&root, fake_runner())?;
+        assert_eq!(reopened.snapshot()?.tasks[0].status, TaskStatus::Succeeded);
         drop(reopened);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn fails_closed_when_two_processes_open_same_state() {
-        let root = temporary_root("lock");
-        let a = Studio::open_with_runner(&root, fake_runner()).unwrap();
+    fn fails_closed_when_two_processes_open_same_state() -> io::Result<()> {
+        let root = temporary_root("lock")?;
+        let a = Studio::open_with_runner(&root, fake_runner())?;
         assert!(Studio::open_with_runner(&root, fake_runner()).is_err());
         drop(a);
         assert!(Studio::open_with_runner(&root, fake_runner()).is_ok());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn studio_releases_its_lock_even_if_a_fork_still_holds_a_file_descriptor() {
-        let root = temporary_root("inherited-lock");
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+    fn studio_releases_its_lock_even_if_a_fork_still_holds_a_file_descriptor() -> io::Result<()> {
+        let root = temporary_root("inherited-lock")?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         // A concurrent fork can hold the same open file description until exec.
-        let inherited = studio._instance_lock.0.try_clone().unwrap();
+        let inherited = studio._instance_lock.0.try_clone()?;
         drop(studio);
         let reopened = Studio::open_with_runner(&root, fake_runner());
         drop(inherited);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
         assert!(reopened.is_ok(), "reopen failed: {:?}", reopened.err());
+        Ok(())
     }
 
     #[test]
-    fn recovers_running_tasks_after_restart() {
-        let root = temporary_root("recovery");
+    fn recovers_running_tasks_after_restart() -> io::Result<()> {
+        let root = temporary_root("recovery")?;
         let mut state = StudioState {
             next_id: 5,
             ..StudioState::default()
@@ -1475,22 +1479,21 @@ mod tests {
             error: None,
         });
         // Legacy Studio allowed a Running state to fill the entire metadata file.
-        let initial_len = serde_json::to_vec_pretty(&state).unwrap().len();
+        let initial_len = serde_json::to_vec_pretty(&state)
+            .map_err(io::Error::other)?
+            .len();
         let prompt_len = state.tasks[0].prompt.len() + (MAX_STATE_BYTES as usize - initial_len);
         state.tasks[0].prompt = "x".repeat(prompt_len);
-        write_state(&root, &serde_json::to_vec_pretty(&state).unwrap()).unwrap();
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        assert_eq!(
-            studio.snapshot().unwrap().tasks[0].status,
-            TaskStatus::Interrupted
-        );
-        assert_eq!(
-            studio.snapshot().unwrap().runs[0].status,
-            TaskStatus::Interrupted
-        );
-        assert_eq!(studio.snapshot().unwrap().tasks[0].prompt.len(), prompt_len);
+        write_state(
+            &root,
+            &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?,
+        )?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
+        assert_eq!(studio.snapshot()?.tasks[0].status, TaskStatus::Interrupted);
+        assert_eq!(studio.snapshot()?.runs[0].status, TaskStatus::Interrupted);
+        assert_eq!(studio.snapshot()?.tasks[0].prompt.len(), prompt_len);
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
@@ -1500,22 +1503,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_bots_saved_before_provider_selection() {
+    fn reads_bots_saved_before_provider_selection() -> io::Result<()> {
         let bot: BotRecord = serde_json::from_str(
             r#"{"id":1,"name":"Existing","workspace":"/project","profile_dir":"/profile"}"#,
         )
-        .unwrap();
+        .map_err(io::Error::other)?;
         assert_eq!(bot.provider, AgentProvider::Codex);
         assert_eq!(bot.profile_dir, Path::new("/profile"));
+        Ok(())
     }
 
-    fn commit_checkout_fixture(project: &Path) {
-        let status = git_command(project).arg("init").status().unwrap();
+    fn commit_checkout_fixture(project: &Path) -> io::Result<()> {
+        let status = git_command(project).arg("init").status()?;
         assert!(status.success());
-        let status = git_command(project)
-            .args(["add", "--all"])
-            .status()
-            .unwrap();
+        let status = git_command(project).args(["add", "--all"]).status()?;
         assert!(status.success());
         let status = git_command(project)
             .args([
@@ -1526,23 +1527,23 @@ mod tests {
             ])
             .args(["commit", "-m", "Initial"])
             .stdout(Stdio::null())
-            .status()
-            .unwrap();
+            .status()?;
         assert!(status.success());
+        Ok(())
     }
 
     #[test]
-    fn edit_mode_never_mutates_original_checkout() {
-        let root = temporary_root("worktree");
+    fn edit_mode_never_mutates_original_checkout() -> io::Result<()> {
+        let root = temporary_root("worktree")?;
         // A Unix path can end with whitespace, including a newline.
         let project = if cfg!(windows) {
             root.join("checkout")
         } else {
             root.join("checkout \n")
         };
-        fs::create_dir(&project).unwrap();
-        fs::write(project.join("file.txt"), "initial\n").unwrap();
-        commit_checkout_fixture(&project);
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
         let studio_root = root.join("state");
         let state_root = studio_root.clone();
         let fake: Arc<AgentRunner> =
@@ -1569,18 +1570,14 @@ mod tests {
                     stderr_bytes: 0,
                 })
             });
-        let studio = Studio::open_with_runner(&studio_root, fake).unwrap();
-        let id = studio
-            .add_bot("Editor", project.clone(), root.join("profile"))
-            .unwrap();
-        let task = studio
-            .submit_with_post_edit(
-                id,
-                "Modify file",
-                AgentMode::EditWorktree,
-                &[CheckKind::RustFmt],
-            )
-            .unwrap();
+        let studio = Studio::open_with_runner(&studio_root, fake)?;
+        let id = studio.add_bot("Editor", project.clone(), root.join("profile"))?;
+        let task = studio.submit_with_post_edit(
+            id,
+            "Modify file",
+            AgentMode::EditWorktree,
+            &[CheckKind::RustFmt],
+        )?;
         for _ in 0..200 {
             if !studio.is_active() {
                 break;
@@ -1588,48 +1585,38 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!studio.is_active());
-        assert_eq!(
-            fs::read_to_string(project.join("file.txt")).unwrap(),
-            "initial\n"
-        );
-        let snapshot = studio.snapshot().unwrap();
+        assert_eq!(fs::read_to_string(project.join("file.txt"))?, "initial\n");
+        let snapshot = studio.snapshot()?;
         assert_eq!(snapshot.tasks[0].mode, AgentMode::EditWorktree);
         assert_eq!(snapshot.tasks[0].status, TaskStatus::Succeeded);
-        let worktree = snapshot.runs[0].worktree_dir.as_ref().unwrap();
-        assert_eq!(
-            fs::read_to_string(worktree.join("file.txt")).unwrap(),
-            "changed\n"
-        );
-        assert!(studio
-            .read_worktree_diff(task)
-            .unwrap()
-            .contains("+changed"));
+        let worktree = snapshot.runs[0]
+            .worktree_dir
+            .as_ref()
+            .ok_or_else(|| io::Error::other("edit worktree is missing"))?;
+        assert_eq!(fs::read_to_string(worktree.join("file.txt"))?, "changed\n");
+        assert!(studio.read_worktree_diff(task)?.contains("+changed"));
         drop(studio);
         let _ = git_command(&project)
             .args(["worktree", "remove", "--force"])
             .arg(worktree)
             .status();
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn edit_rejects_state_inside_the_checkout_through_a_symlinked_parent() {
-        let fixture = temporary_root("worktree-overlap");
+    fn edit_rejects_state_inside_the_checkout_through_a_symlinked_parent() -> io::Result<()> {
+        let fixture = temporary_root("worktree-overlap")?;
         let project = fixture.join("checkout");
-        fs::create_dir(&project).unwrap();
-        fs::write(project.join("file.txt"), "initial\n").unwrap();
-        commit_checkout_fixture(&project);
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
         let alias = fixture.join("alias");
-        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        std::os::unix::fs::symlink(&project, &alias)?;
         let studio_root = alias.join("state");
-        let studio = Studio::open_with_runner(&studio_root, fake_runner()).unwrap();
-        let bot = studio
-            .add_bot("Editor", project.clone(), fixture.join("profile"))
-            .unwrap();
-        studio
-            .submit_with_mode(bot, "Modify file", AgentMode::EditWorktree)
-            .unwrap();
+        let studio = Studio::open_with_runner(&studio_root, fake_runner())?;
+        let bot = studio.add_bot("Editor", project.clone(), fixture.join("profile"))?;
+        studio.submit_with_mode(bot, "Modify file", AgentMode::EditWorktree)?;
         for _ in 0..200 {
             if !studio.is_active() {
                 break;
@@ -1638,10 +1625,10 @@ mod tests {
         }
         assert!(!studio.is_active());
 
-        let state = read_state(&studio_root).unwrap();
+        let state = read_state(&studio_root)?;
         let worktrees_created = studio_root.join("worktrees").exists();
         drop(studio);
-        fs::remove_dir_all(fixture).unwrap();
+        fs::remove_dir_all(fixture)?;
 
         assert_eq!(state.tasks[0].status, TaskStatus::Failed);
         assert_eq!(
@@ -1650,17 +1637,18 @@ mod tests {
         );
         assert!(state.runs[0].worktree_dir.is_none());
         assert!(!worktrees_created);
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn cancelling_an_edit_stops_git_checkout_before_agent_launch() {
-        let root = temporary_root("cancel-worktree");
+    fn cancelling_an_edit_stops_git_checkout_before_agent_launch() -> io::Result<()> {
+        let root = temporary_root("cancel-worktree")?;
         let project = root.join("checkout");
-        fs::create_dir(&project).unwrap();
-        fs::write(project.join("file.txt"), "initial\n").unwrap();
-        fs::write(project.join(".gitattributes"), "file.txt filter=slow\n").unwrap();
-        commit_checkout_fixture(&project);
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        fs::write(project.join(".gitattributes"), "file.txt filter=slow\n")?;
+        commit_checkout_fixture(&project)?;
         let filter = root.join("filter.sh");
         fs::write(
             &filter,
@@ -1672,46 +1660,39 @@ mod tests {
              attempts=$((attempts + 1))\n\
              done\n\
              cat\n",
-        )
-        .unwrap();
+        )?;
         let command = format!(
             "sh '{}'",
             filter.display().to_string().replace('\'', "'\\''")
         );
         assert!(git_command(&project)
             .args(["config", "filter.slow.smudge", &command])
-            .status()
-            .unwrap()
+            .status()?
             .success());
 
         let studio_root = root.join("state");
         let studio = Studio::open_with_runner(
             &studio_root,
-            Arc::new(|_, _, _, _, _| panic!("agent launched after cancellation")),
-        )
-        .unwrap();
-        let bot = studio
-            .add_bot("Editor", project.clone(), root.join("profile"))
-            .unwrap();
-        let task = studio
-            .submit_with_mode(bot, "Modify file", AgentMode::EditWorktree)
-            .unwrap();
+            Arc::new(|_, _, _, _, _| Err(io::Error::other("agent launched after cancellation"))),
+        )?;
+        let bot = studio.add_bot("Editor", project.clone(), root.join("profile"))?;
+        let task = studio.submit_with_mode(bot, "Modify file", AgentMode::EditWorktree)?;
         let ready = root.join("ready");
         let deadline = Instant::now() + Duration::from_secs(3);
         while !ready.exists() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(ready.exists(), "Git did not launch the checkout filter");
-        studio.cancel_task(task).unwrap();
+        studio.cancel_task(task)?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while studio.is_active() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         let stopped_while_filter_was_blocked = !studio.is_active();
-        fs::write(root.join("release"), "").unwrap();
+        fs::write(root.join("release"), "")?;
         assert!(stopped_while_filter_was_blocked);
 
-        let persisted = read_state(&studio_root).unwrap();
+        let persisted = read_state(&studio_root)?;
         assert_eq!(persisted.tasks[0].status, TaskStatus::Cancelled);
         assert_eq!(persisted.runs[0].status, TaskStatus::Cancelled);
         assert!(persisted.runs[0].worktree_dir.is_none());
@@ -1721,8 +1702,7 @@ mod tests {
             .exists());
         let worktrees = git_command(&project)
             .args(["worktree", "list", "--porcelain"])
-            .output()
-            .unwrap();
+            .output()?;
         assert!(worktrees.status.success());
         assert_eq!(
             String::from_utf8_lossy(&worktrees.stdout)
@@ -1731,17 +1711,14 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(
-            fs::read_to_string(project.join("file.txt")).unwrap(),
-            "initial\n"
-        );
+        assert_eq!(fs::read_to_string(project.join("file.txt"))?, "initial\n");
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn failed_persist_does_not_poison_shared_state() {
-        let root = temporary_root("rollback");
+    fn failed_persist_does_not_poison_shared_state() -> io::Result<()> {
+        let root = temporary_root("rollback")?;
         let mut shared = StudioState::default();
         let mut candidate = shared.clone();
         candidate.bots.push(BotRecord {
@@ -1754,12 +1731,12 @@ mod tests {
         assert!(commit_state(&root, &mut shared, candidate).is_err());
         assert!(shared.bots.is_empty());
         assert_eq!(shared.next_id, 1);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn cancellation_rejects_wrong_task_and_persists_cancelled_status() {
-        let root = temporary_root("cancel");
+    fn cancellation_rejects_wrong_task_and_persists_cancelled_status() -> io::Result<()> {
+        let root = temporary_root("cancel")?;
         let fake: Arc<AgentRunner> = Arc::new(|_bot, _prompt, log_root, _mode, token| {
             for _ in 0..200 {
                 if token.is_cancelled() {
@@ -1783,19 +1760,17 @@ mod tests {
                 "cancel not received",
             ))
         });
-        let studio = Studio::open_with_runner(&root, fake).unwrap();
-        let bot_id = studio
-            .add_bot(
-                "Cancelled bot",
-                root.join("workspace"),
-                root.join("profile"),
-            )
-            .unwrap();
-        let task_id = studio.submit(bot_id, "stop me").unwrap();
+        let studio = Studio::open_with_runner(&root, fake)?;
+        let bot_id = studio.add_bot(
+            "Cancelled bot",
+            root.join("workspace"),
+            root.join("profile"),
+        )?;
+        let task_id = studio.submit(bot_id, "stop me")?;
         assert_eq!(studio.active_task_id(), Some(task_id));
         assert!(studio.cancel_task(task_id + 1).is_err());
         assert!(!studio.cancellation_requested(task_id));
-        studio.cancel_task(task_id).unwrap();
+        studio.cancel_task(task_id)?;
         assert!(studio.cancellation_requested(task_id));
         for _ in 0..200 {
             if !studio.is_active() {
@@ -1805,36 +1780,27 @@ mod tests {
         }
         assert!(!studio.is_active());
         assert!(studio.cancel_task(task_id).is_err());
-        assert_eq!(
-            studio.snapshot().unwrap().tasks[0].status,
-            TaskStatus::Cancelled
-        );
-        assert_eq!(
-            studio.snapshot().unwrap().runs[0].status,
-            TaskStatus::Cancelled
-        );
+        assert_eq!(studio.snapshot()?.tasks[0].status, TaskStatus::Cancelled);
+        assert_eq!(studio.snapshot()?.runs[0].status, TaskStatus::Cancelled);
         drop(studio);
-        let reopened = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        assert_eq!(
-            reopened.snapshot().unwrap().tasks[0].status,
-            TaskStatus::Cancelled
-        );
+        let reopened = Studio::open_with_runner(&root, fake_runner())?;
+        assert_eq!(reopened.snapshot()?.tasks[0].status, TaskStatus::Cancelled);
         drop(reopened);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn rejects_unsafe_bot_parameters_and_prompts() {
-        let root = temporary_root("validation");
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+    fn rejects_unsafe_bot_parameters_and_prompts() -> io::Result<()> {
+        let root = temporary_root("validation")?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         assert!(studio.add_bot("", root.clone(), root.clone()).is_err());
         assert!(studio
             .add_bot("Bad", PathBuf::from("relative"), root.clone())
             .is_err());
         assert!(studio.submit(123, "valid").is_err());
-        let id = studio.add_bot("Good", root.clone(), root.clone()).unwrap();
+        let id = studio.add_bot("Good", root.clone(), root.clone())?;
         assert!(studio.submit(id, "  ").is_err());
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 }

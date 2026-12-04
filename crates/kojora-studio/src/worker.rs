@@ -905,12 +905,6 @@ impl StudioConnection {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     use crate::{AgentRunner, BotRecord, TaskStatus};
@@ -918,19 +912,19 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    fn test_root() -> PathBuf {
+    fn test_root() -> io::Result<PathBuf> {
         // Account for long macOS temporary paths and the Unix socket path limit.
         let root = std::env::temp_dir().join(format!(
             "kjw-{}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
+                .map_err(io::Error::other)?
                 .as_nanos()
         ));
-        fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        root
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        Ok(root)
     }
 
     fn fake_runner() -> Arc<AgentRunner> {
@@ -957,8 +951,8 @@ mod tests {
     }
 
     #[test]
-    fn status_reports_cancellation_for_the_selected_parallel_task() {
-        let root = test_root();
+    fn status_reports_cancellation_for_the_selected_parallel_task() -> io::Result<()> {
+        let root = test_root()?;
         let release = Arc::new(AtomicBool::new(false));
         let allow_finish = Arc::clone(&release);
         let fake = fake_runner();
@@ -976,17 +970,12 @@ mod tests {
                 memory_mib_per_task: 128,
                 total_memory_mib: 256,
             },
-        )
-        .unwrap();
-        let first = studio
-            .add_bot("First", root.join("project"), root.join("first"))
-            .unwrap();
-        let second = studio
-            .add_bot("Second", root.join("project"), root.join("second"))
-            .unwrap();
-        let first = studio.submit(first, "Read from account one").unwrap();
-        let second = studio.submit(second, "Read from account two").unwrap();
-        studio.cancel_task(second).unwrap();
+        )?;
+        let first = studio.add_bot("First", root.join("project"), root.join("first"))?;
+        let second = studio.add_bot("Second", root.join("project"), root.join("second"))?;
+        let first = studio.submit(first, "Read from account one")?;
+        let second = studio.submit(second, "Read from account two")?;
+        studio.cancel_task(second)?;
         let activity = status(&studio, ProcessLimits::default(), None);
         release.store(true, Ordering::Release);
         assert_eq!(activity.concurrency, 2);
@@ -1013,14 +1002,14 @@ mod tests {
         }
         assert!(!studio.is_active());
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn shutdown_observes_newly_completed_edit_tasks() {
-        let root = test_root();
+    fn shutdown_observes_newly_completed_edit_tasks() -> io::Result<()> {
+        let root = test_root()?;
         let worktree = root.join("worktrees/task-1");
-        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&worktree)?;
         let limits = ProcessLimits {
             address_space_mib: Some(8192),
             cpu_seconds: Some(60),
@@ -1042,9 +1031,8 @@ mod tests {
                 }
                 Ok(None)
             }),
-        )
-        .unwrap();
-        let finished_ms = crate::unix_ms().unwrap();
+        )?;
+        let finished_ms = crate::unix_ms()?;
         let state = StudioState {
             next_id: 4,
             tasks: vec![crate::TaskRecord {
@@ -1071,12 +1059,15 @@ mod tests {
             }],
             ..StudioState::default()
         };
-        crate::persist(&root, &state).unwrap();
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+        crate::persist(&root, &state)?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let shutdown = dispatch(&studio, limits, &checks, Request::Shutdown);
         release.store(true, Ordering::Release);
-        assert_eq!(shutdown.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(checks.snapshot().unwrap()[0].hook, HookPhase::PostEdit);
+        assert_eq!(
+            shutdown.err().map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(checks.snapshot()?[0].hook, HookPhase::PostEdit);
         for _ in 0..200 {
             if checks.pending_count() == 0 {
                 break;
@@ -1084,18 +1075,18 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(matches!(
-            dispatch(&studio, limits, &checks, Request::Shutdown).unwrap(),
+            dispatch(&studio, limits, &checks, Request::Shutdown)?,
             (Response::Ok, true)
         ));
         drop(checks);
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn daemon_ipc_survives_client_disconnect_and_reuses_state() {
-        let root = test_root();
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+    fn daemon_ipc_survives_client_disconnect_and_reuses_state() -> io::Result<()> {
+        let root = test_root()?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let socket = root.join("worker.sock");
         let server = thread::spawn(move || serve(studio, ProcessLimits::default()));
         for _ in 0..200 {
@@ -1104,64 +1095,52 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let client = WorkerClient::connect(&socket).expect("connect to daemon");
-        assert_eq!(client.status().unwrap().concurrency, 1);
-        let bot = client
-            .add_bot("A", root.join("workspace"), root.join("profile"))
-            .unwrap();
+        let client = WorkerClient::connect(&socket)?;
+        assert_eq!(client.status()?.concurrency, 1);
+        let bot = client.add_bot("A", root.join("workspace"), root.join("profile"))?;
         let claude_profile = root.join("claude-work");
-        let claude_bot = client
-            .add_bot_with_provider(
-                "Claude Work",
-                root.join("workspace"),
-                claude_profile.clone(),
-                AgentProvider::ClaudeCode,
-            )
-            .unwrap();
+        let claude_bot = client.add_bot_with_provider(
+            "Claude Work",
+            root.join("workspace"),
+            claude_profile.clone(),
+            AgentProvider::ClaudeCode,
+        )?;
         assert_eq!(
             client
                 .submit_with_mode(claude_bot, "Try editing", AgentMode::EditWorktree)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::Unsupported
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
         );
-        let task = client
-            .submit_with_mode(bot, "Describe it", AgentMode::Inspect)
-            .unwrap();
+        let task = client.submit_with_mode(bot, "Describe it", AgentMode::Inspect)?;
         drop(client); // UI can exit without interrupting the running worker.
-        let second = WorkerClient::connect(&socket).unwrap();
-        let state = second.snapshot().unwrap();
+        let second = WorkerClient::connect(&socket)?;
+        let state = second.snapshot()?;
         assert_eq!(state.bots[0].provider, AgentProvider::Codex);
         assert_eq!(state.bots[1].provider, AgentProvider::ClaudeCode);
         assert_eq!(state.bots[1].profile_dir, claude_profile);
         for _ in 0..200 {
-            if second.snapshot().unwrap().tasks[0].status == TaskStatus::Succeeded {
+            if second.snapshot()?.tasks[0].status == TaskStatus::Succeeded {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            second.snapshot().unwrap().tasks[0].status,
-            TaskStatus::Succeeded
-        );
-        assert!(second
-            .read_log_tail(task, false)
-            .unwrap()
-            .contains("Describe it"));
+        assert_eq!(second.snapshot()?.tasks[0].status, TaskStatus::Succeeded);
+        assert!(second.read_log_tail(task, false)?.contains("Describe it"));
         assert!(second.cancel_task(task).is_err());
-        second.shutdown().unwrap();
-        server.join().unwrap().unwrap();
+        second.shutdown()?;
+        server
+            .join()
+            .map_err(|_| io::Error::other("Worker thread panicked"))??;
         assert!(!socket.exists());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn worker_accepts_a_full_length_prompt_after_json_escaping() {
-        let root = test_root();
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        let bot = studio
-            .add_bot("A", root.join("workspace"), root.join("profile"))
-            .unwrap();
+    fn worker_accepts_a_full_length_prompt_after_json_escaping() -> io::Result<()> {
+        let root = test_root()?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
+        let bot = studio.add_bot("A", root.join("workspace"), root.join("profile"))?;
         let socket = root.join("worker.sock");
         let server = thread::spawn(move || serve(studio, ProcessLimits::default()));
         let mut connected = None;
@@ -1172,29 +1151,32 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let client = connected.unwrap();
+        let client = connected.ok_or_else(|| io::Error::other("Worker never became reachable"))?;
         let prompt = "\u{0001}".repeat(crate::MAX_PROMPT_BYTES);
         let submitted = client.submit_with_mode(bot, &prompt, AgentMode::Inspect);
         for _ in 0..200 {
-            if client.status().unwrap().active_count == 0 {
+            if client.status()?.active_count == 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let state = client.snapshot().unwrap();
-        client.shutdown().unwrap();
-        server.join().unwrap().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let state = client.snapshot()?;
+        client.shutdown()?;
+        server
+            .join()
+            .map_err(|_| io::Error::other("Worker thread panicked"))??;
+        fs::remove_dir_all(root)?;
 
-        let task_id = submitted.unwrap();
+        let task_id = submitted?;
         assert_eq!(state.tasks[0].id, task_id);
         assert_eq!(state.tasks[0].prompt, prompt);
         assert_eq!(state.tasks[0].status, TaskStatus::Succeeded);
+        Ok(())
     }
 
     #[test]
-    fn worker_keeps_the_tail_of_large_assistant_messages() {
-        let root = test_root();
+    fn worker_keeps_the_tail_of_large_assistant_messages() -> io::Result<()> {
+        let root = test_root()?;
         let fake = fake_runner();
         let runner: Arc<AgentRunner> = Arc::new(move |bot, prompt, log, mode, token| {
             let mut outcome = fake(bot, prompt, log, mode, token)?;
@@ -1212,7 +1194,7 @@ mod tests {
             outcome.stdout_bytes = json.len() as u64;
             Ok(outcome)
         });
-        let studio = Studio::open_with_runner(&root, runner).unwrap();
+        let studio = Studio::open_with_runner(&root, runner)?;
         let socket = root.join("worker.sock");
         let server = thread::spawn(move || serve(studio, ProcessLimits::default()));
         let mut connected = None;
@@ -1223,37 +1205,37 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let client = connected.unwrap();
+        let client = connected.ok_or_else(|| io::Error::other("Worker never became reachable"))?;
         let mut output = Vec::new();
         for provider in AgentProvider::ALL {
-            let bot = client
-                .add_bot_with_provider(
-                    provider.label(),
-                    root.join("project"),
-                    root.join("profile"),
-                    provider,
-                )
-                .unwrap();
-            let task = client
-                .submit_with_mode(bot, "Report", AgentMode::Inspect)
-                .unwrap();
+            let bot = client.add_bot_with_provider(
+                provider.label(),
+                root.join("project"),
+                root.join("profile"),
+                provider,
+            )?;
+            let task = client.submit_with_mode(bot, "Report", AgentMode::Inspect)?;
             for _ in 0..200 {
-                if client.status().unwrap().active_count == 0 {
+                if client.status()?.active_count == 0 {
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
             }
-            let raw = client.read_log_tail(task, false).unwrap();
+            let raw = client.read_log_tail(task, false)?;
             assert!(provider.extract_text(&raw).is_empty());
-            output.push((provider, client.read_agent_output(task, provider).unwrap()));
+            output.push((provider, client.read_agent_output(task, provider)?));
         }
-        client.shutdown().unwrap();
-        server.join().unwrap().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        client.shutdown()?;
+        server
+            .join()
+            .map_err(|_| io::Error::other("Worker thread panicked"))??;
+        fs::remove_dir_all(root)?;
 
         for (provider, output) in output {
             let AgentOutput::Message(text) = output else {
-                panic!("{provider:?} returned raw text instead of the assistant message");
+                return Err(io::Error::other(format!(
+                    "{provider:?} returned raw text instead of the assistant message"
+                )));
             };
             assert!(
                 text.ends_with(" end of response"),
@@ -1262,24 +1244,25 @@ mod tests {
             assert!(text.starts_with("[earlier output omitted]\n"));
             assert!(text.len() <= crate::MAX_LOG_TAIL_BYTES);
         }
+        Ok(())
     }
 
     #[test]
-    fn slow_worktree_diff_keeps_status_and_cancellation_available() {
-        let root = test_root().canonicalize().unwrap();
+    fn slow_worktree_diff_keeps_status_and_cancellation_available() -> io::Result<()> {
+        let root = test_root()?.canonicalize()?;
         let project = root.join("project");
-        fs::create_dir(&project).unwrap();
-        let git = |args: &[&str]| {
+        fs::create_dir(&project)?;
+        let git = |args: &[&str]| -> io::Result<()> {
             assert!(crate::git_command(&project)
                 .args(args)
                 .stdout(std::process::Stdio::null())
-                .status()
-                .unwrap()
+                .status()?
                 .success());
+            Ok(())
         };
-        git(&["init"]);
-        fs::write(project.join("file.txt"), "before\n").unwrap();
-        git(&["add", "file.txt"]);
+        git(&["init"])?;
+        fs::write(project.join("file.txt"), "before\n")?;
+        git(&["add", "file.txt"])?;
         git(&[
             "-c",
             "user.name=Kojora",
@@ -1288,14 +1271,13 @@ mod tests {
             "commit",
             "-m",
             "Initial",
-        ]);
+        ])?;
         let monitor = root.join("fsmonitor");
         fs::write(
             &monitor,
             "#!/bin/sh\n: > .monitor-started\ncount=0\nwhile [ ! -f .monitor-release ] && [ \"$count\" -lt 350 ]; do\n  sleep 0.02\n  count=$((count+1))\ndone\nexit 1\n",
-        )
-        .unwrap();
-        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700)).unwrap();
+        )?;
+        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700))?;
 
         let fake = fake_runner();
         let runner: Arc<AgentRunner> = Arc::new(move |bot, prompt, logs, mode, token| {
@@ -1312,23 +1294,28 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::TimedOut))
         });
         let state_dir = root.join("state");
-        let studio = Studio::open_with_runner(&state_dir, runner).unwrap();
-        let bot = studio
-            .add_bot("Bot", project.clone(), root.join("profile"))
-            .unwrap();
-        let edit = studio
-            .submit_with_mode(bot, "Edit", AgentMode::EditWorktree)
-            .unwrap();
+        let studio = Studio::open_with_runner(&state_dir, runner)?;
+        let bot = studio.add_bot("Bot", project.clone(), root.join("profile"))?;
+        let edit = studio.submit_with_mode(bot, "Edit", AgentMode::EditWorktree)?;
         for _ in 0..200 {
             if !studio.is_active() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let state = studio.snapshot().unwrap();
+        let state = studio.snapshot()?;
         assert_eq!(state.tasks[0].status, TaskStatus::Succeeded);
-        let worktree = state.runs[0].worktree_dir.as_ref().unwrap();
-        git(&["config", "core.fsmonitor", monitor.to_str().unwrap()]);
+        let worktree = state.runs[0]
+            .worktree_dir
+            .as_ref()
+            .ok_or_else(|| io::Error::other("edit worktree is missing"))?;
+        git(&[
+            "config",
+            "core.fsmonitor",
+            monitor
+                .to_str()
+                .ok_or_else(|| io::Error::other("monitor path is not UTF-8"))?,
+        ])?;
 
         let socket = state_dir.join("worker.sock");
         let server = thread::spawn(move || serve(studio, ProcessLimits::default()));
@@ -1340,10 +1327,8 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let client = client.unwrap();
-        let inspect = client
-            .submit_with_mode(bot, "Inspect", AgentMode::Inspect)
-            .unwrap();
+        let client = client.ok_or_else(|| io::Error::other("Worker never became reachable"))?;
+        let inspect = client.submit_with_mode(bot, "Inspect", AgentMode::Inspect)?;
         let preview_client = client.clone();
         let diff = thread::spawn(move || preview_client.read_worktree_diff(edit));
         for _ in 0..200 {
@@ -1363,104 +1348,119 @@ mod tests {
                 Ok(String::new()),
             )
         };
-        fs::write(worktree.join(".monitor-release"), "").unwrap();
-        let diff = diff.join().unwrap();
+        fs::write(worktree.join(".monitor-release"), "")?;
+        let diff = diff
+            .join()
+            .map_err(|_| io::Error::other("diff thread panicked"))?;
         if cancel.is_err() {
             let _ = client.cancel_task(inspect);
         }
-        let stopped = (0..200).any(|_| match client.shutdown() {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
-                false
+        let mut stopped = false;
+        for _ in 0..200 {
+            match client.shutdown() {
+                Ok(()) => {
+                    stopped = true;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => panic!("could not stop Worker: {error}"),
-        });
+        }
         assert!(stopped, "Worker did not stop after the preview finished");
-        server.join().unwrap().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        server
+            .join()
+            .map_err(|_| io::Error::other("Worker thread panicked"))??;
+        fs::remove_dir_all(root)?;
 
-        assert_eq!(activity.unwrap().active_task, Some(inspect));
-        cancel.unwrap();
+        assert_eq!(activity?.active_task, Some(inspect));
+        cancel?;
         assert_eq!(
-            second_preview.unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            second_preview.err().map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
         );
-        assert!(diff.unwrap().contains("+after"));
+        assert!(diff?.contains("+after"));
+        Ok(())
     }
 
     #[test]
-    fn rejects_public_or_symlinked_control_sockets() {
-        let root = test_root();
+    fn rejects_public_or_symlinked_control_sockets() -> io::Result<()> {
+        let root = test_root()?;
         let socket = root.join("worker.sock");
         // A regular file cannot masquerade as the worker endpoint.
-        fs::write(&socket, b"fake").unwrap();
+        fs::write(&socket, b"fake")?;
         assert_eq!(
-            verify_private_socket(&socket).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            verify_private_socket(&socket)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
         assert_eq!(
-            remove_stale_socket(&socket).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            remove_stale_socket(&socket).err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
-        assert_eq!(fs::read(&socket).unwrap(), b"fake");
-        fs::remove_file(&socket).unwrap();
+        assert_eq!(fs::read(&socket)?, b"fake");
+        fs::remove_file(&socket)?;
         let target = root.join("target");
-        fs::write(&target, b"untouched").unwrap();
-        std::os::unix::fs::symlink(&target, &socket).unwrap();
+        fs::write(&target, b"untouched")?;
+        std::os::unix::fs::symlink(&target, &socket)?;
         assert_eq!(
-            remove_stale_socket(&socket).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            remove_stale_socket(&socket).err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
-        assert!(fs::symlink_metadata(&socket).unwrap().is_symlink());
-        assert_eq!(fs::read(&target).unwrap(), b"untouched");
-        fs::remove_file(&socket).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(fs::symlink_metadata(&socket)?.is_symlink());
+        assert_eq!(fs::read(&target)?, b"untouched");
+        fs::remove_file(&socket)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
         assert!(verify_private_socket(&socket).is_err());
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn worker_refuses_to_replace_a_live_socket() {
-        let root = test_root();
+    fn worker_refuses_to_replace_a_live_socket() -> io::Result<()> {
+        let root = test_root()?;
         let socket = root.join("worker.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = UnixListener::bind(&socket)?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
 
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
-        let error = serve(studio, ProcessLimits::default()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
+        let result = serve(studio, ProcessLimits::default());
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
         assert!(socket.exists(), "a live socket must remain in place");
         drop(listener);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn socket_cleanup_preserves_a_file_that_replaced_the_listener_path() {
-        let root = test_root();
+    fn socket_cleanup_preserves_a_file_that_replaced_the_listener_path() -> io::Result<()> {
+        let root = test_root()?;
         let socket = root.join("worker.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
+        let listener = UnixListener::bind(&socket)?;
         let guard = SocketGuard {
             path: socket.clone(),
-            metadata: fs::symlink_metadata(&socket).unwrap(),
+            metadata: fs::symlink_metadata(&socket)?,
         };
-        fs::remove_file(&socket).unwrap();
-        fs::write(&socket, b"keep me").unwrap();
+        fs::remove_file(&socket)?;
+        fs::write(&socket, b"keep me")?;
         drop(guard);
-        assert_eq!(fs::read(&socket).unwrap(), b"keep me");
+        assert_eq!(fs::read(&socket)?, b"keep me");
         drop(listener);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn worker_can_restart_with_an_owned_stale_socket() {
-        let root = test_root();
+    fn worker_can_restart_with_an_owned_stale_socket() -> io::Result<()> {
+        let root = test_root()?;
         let socket = root.join("worker.sock");
-        let listener = UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = UnixListener::bind(&socket)?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
         drop(listener);
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let restarted = thread::spawn(move || serve(studio, ProcessLimits::default()));
         let mut connected = None;
         for _ in 0..200 {
@@ -1474,23 +1474,26 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         if let Some(client) = &connected {
-            client.shutdown().unwrap();
+            client.shutdown()?;
         } else {
             assert!(restarted.is_finished(), "Worker never became reachable");
         }
-        let result = restarted.join().unwrap();
+        let result = restarted
+            .join()
+            .map_err(|_| io::Error::other("restarted Worker thread panicked"))?;
         let socket_removed = !socket.exists();
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
 
-        result.unwrap();
+        result?;
         assert!(connected.is_some());
         assert!(socket_removed);
+        Ok(())
     }
 
     #[test]
-    fn rejects_oversized_frames() {
-        let root = test_root();
-        let studio = Studio::open_with_runner(&root, fake_runner()).unwrap();
+    fn rejects_oversized_frames() -> io::Result<()> {
+        let root = test_root()?;
+        let studio = Studio::open_with_runner(&root, fake_runner())?;
         let socket = root.join("worker.sock");
         let server = thread::spawn(move || serve(studio, ProcessLimits::default()));
         for _ in 0..200 {
@@ -1499,13 +1502,13 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream
-            .write_all(&(MAX_REQUEST as u32 + 1).to_be_bytes())
-            .unwrap();
+        let mut stream = UnixStream::connect(&socket)?;
+        stream.write_all(&(MAX_REQUEST as u32 + 1).to_be_bytes())?;
         drop(stream);
-        WorkerClient::connect(&socket).unwrap().shutdown().unwrap();
-        server.join().unwrap().unwrap();
-        fs::remove_dir_all(root).unwrap();
+        WorkerClient::connect(&socket)?.shutdown()?;
+        server
+            .join()
+            .map_err(|_| io::Error::other("Worker thread panicked"))??;
+        fs::remove_dir_all(root)
     }
 }

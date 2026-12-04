@@ -1106,23 +1106,17 @@ fn write_journal(root: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    fn setup() -> (PathBuf, CheckPolicy, PathBuf) {
+    fn setup() -> io::Result<(PathBuf, CheckPolicy, PathBuf)> {
         static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "kojora-checks-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .map_err(io::Error::other)?
                 .as_nanos(),
             NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -1132,9 +1126,9 @@ mod tests {
             "create check fixture {root:?}: {created:?}"
         );
         let worktree = root.join("worktrees").join("task-1");
-        fs::create_dir_all(&worktree).unwrap();
+        fs::create_dir_all(&worktree)?;
         #[cfg(unix)]
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let policy = CheckPolicy {
             enabled: true,
             max_pending: 4,
@@ -1146,7 +1140,7 @@ mod tests {
             post_edit: vec![CheckKind::RustFmt],
             pre_merge: vec![],
         };
-        (root, policy, worktree)
+        Ok((root, policy, worktree))
     }
 
     fn completed_edit(finished_ms: u64, worktree: PathBuf) -> crate::StudioState {
@@ -1180,69 +1174,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rejects_symlinked_check_state_without_modifying_target_permissions() {
+    fn rejects_symlinked_check_state_without_modifying_target_permissions() -> io::Result<()> {
         use std::os::unix::fs::symlink;
-        let (root, policy, _) = setup();
+        let (root, policy, _) = setup()?;
         let target = root.join("other");
-        fs::create_dir(&target).unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(&target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
         let checks_root = root.join("checks");
-        symlink(&target, &checks_root).unwrap();
+        symlink(&target, &checks_root)?;
         assert_eq!(
-            CheckQueue::open(&checks_root, policy).err().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
+            CheckQueue::open(&checks_root, policy)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o755);
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn rejects_public_check_state_and_untrusted_journal_files() {
+    fn rejects_public_check_state_and_untrusted_journal_files() -> io::Result<()> {
         use std::os::unix::fs::symlink;
-        let (root, policy, _) = setup();
+        let (root, policy, _) = setup()?;
         let checks_root = root.join("checks");
-        fs::create_dir(&checks_root).unwrap();
-        fs::set_permissions(&checks_root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir(&checks_root)?;
+        fs::set_permissions(&checks_root, fs::Permissions::from_mode(0o755))?;
         assert_eq!(
             CheckQueue::open(&checks_root, policy.clone())
                 .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::PermissionDenied
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
         assert_eq!(
-            fs::metadata(&checks_root).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&checks_root)?.permissions().mode() & 0o777,
             0o755
         );
-        fs::set_permissions(&checks_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&checks_root, fs::Permissions::from_mode(0o700))?;
         let other = root.join("other.json");
-        fs::write(
-            &other,
-            serde_json::to_vec(&CheckJournal::default()).unwrap(),
-        )
-        .unwrap();
+        fs::write(&other, serde_json::to_vec(&CheckJournal::default())?)?;
         let journal_file = checks_root.join("checks.json");
-        symlink(&other, &journal_file).unwrap();
+        symlink(&other, &journal_file)?;
         assert!(CheckQueue::open(&checks_root, policy.clone()).is_err());
-        fs::remove_file(&journal_file).unwrap();
-        fs::write(&journal_file, fs::read(&other).unwrap()).unwrap();
-        fs::set_permissions(&journal_file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_file(&journal_file)?;
+        fs::write(&journal_file, fs::read(&other)?)?;
+        fs::set_permissions(&journal_file, fs::Permissions::from_mode(0o644))?;
         assert_eq!(
             CheckQueue::open(&checks_root, policy.clone())
                 .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::PermissionDenied
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
-        fs::set_permissions(&journal_file, fs::Permissions::from_mode(0o600)).unwrap();
-        let queue = CheckQueue::open(&checks_root, policy).unwrap();
-        assert!(queue.snapshot().unwrap().is_empty());
+        fs::set_permissions(&journal_file, fs::Permissions::from_mode(0o600))?;
+        let queue = CheckQueue::open(&checks_root, policy)?;
+        assert!(queue.snapshot()?.is_empty());
         drop(queue);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
@@ -1260,8 +1247,8 @@ mod tests {
     }
 
     #[test]
-    fn deduplicates_post_edit_checks_and_persists_history() {
-        let (root, policy, worktree) = setup();
+    fn deduplicates_post_edit_checks_and_persists_history() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let counter = Arc::new(AtomicUsize::new(0));
         let counts = Arc::clone(&counter);
         let runner: Arc<CheckRunner> = Arc::new(move |_, log_root, _, _, _| {
@@ -1278,42 +1265,32 @@ mod tests {
                 stderr_bytes: 0,
             })
         });
-        let checks =
-            CheckQueue::open_with_runner(root.join("checks"), policy.clone(), runner).unwrap();
-        let a = checks
-            .enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)
-            .unwrap();
-        let b = checks
-            .enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy.clone(), runner)?;
+        let a = checks.enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)?;
+        let b = checks.enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)?;
         assert_eq!(a, b);
         for _ in 0..200 {
-            if checks.snapshot().unwrap()[0].status == CheckStatus::Succeeded {
+            if checks.snapshot()?[0].status == CheckStatus::Succeeded {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(checks.snapshot().unwrap()[0].status, CheckStatus::Succeeded);
+        assert_eq!(checks.snapshot()?[0].status, CheckStatus::Succeeded);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
         drop(checks);
-        let reopened = CheckQueue::open(root.join("checks"), policy).unwrap();
-        assert_eq!(
-            reopened.snapshot().unwrap()[0].status,
-            CheckStatus::Succeeded
-        );
-        fs::remove_dir_all(root).unwrap();
+        let reopened = CheckQueue::open(root.join("checks"), policy)?;
+        assert_eq!(reopened.snapshot()?[0].status, CheckStatus::Succeeded);
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn completed_pre_merge_checks_can_be_queued_again() {
-        let (root, mut policy, worktree) = setup();
+    fn completed_pre_merge_checks_can_be_queued_again() -> io::Result<()> {
+        let (root, mut policy, worktree) = setup()?;
         policy.pre_merge = vec![CheckKind::RustFmt];
         let runner: Arc<CheckRunner> =
             Arc::new(|_, _, _, _, _| Err(io::Error::other("fixture result")));
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
-        let first = checks
-            .enqueue(1, HookPhase::PreMerge, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        let first = checks.enqueue(1, HookPhase::PreMerge, CheckKind::RustFmt, &worktree)?;
         for _ in 0..200 {
             if checks.pending_count() == 0 {
                 break;
@@ -1321,10 +1298,8 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(checks.pending_count(), 0);
-        fs::write(worktree.join("changed.txt"), "new contents").unwrap();
-        let second = checks
-            .enqueue(1, HookPhase::PreMerge, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        fs::write(worktree.join("changed.txt"), "new contents")?;
+        let second = checks.enqueue(1, HookPhase::PreMerge, CheckKind::RustFmt, &worktree)?;
         for _ in 0..200 {
             if checks.pending_count() == 0 {
                 break;
@@ -1334,12 +1309,12 @@ mod tests {
         assert_eq!(checks.pending_count(), 0);
         assert!(second > first);
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn observer_reports_queue_saturation_and_retries_the_unqueued_hook() {
-        let (root, mut policy, worktree) = setup();
+    fn observer_reports_queue_saturation_and_retries_the_unqueued_hook() -> io::Result<()> {
+        let (root, mut policy, worktree) = setup()?;
         policy.max_pending = 1;
         policy.post_edit = vec![CheckKind::RustFmt, CheckKind::RustClippy];
         let release = Arc::new(AtomicBool::new(false));
@@ -1350,7 +1325,7 @@ mod tests {
             }
             Err(io::Error::other("fake check result"))
         });
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
         let state = completed_edit(checks.activated_ms, worktree);
 
         let blocked = checks.try_observe_post_edit(&state);
@@ -1363,8 +1338,11 @@ mod tests {
         }
         // The original observation remains blocked after the first job exits.
         assert_eq!(checks.pending_count(), 0);
-        assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        checks.try_observe_post_edit(&state).unwrap();
+        assert_eq!(
+            blocked.err().map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        checks.try_observe_post_edit(&state)?;
         for _ in 0..200 {
             if checks.pending_count() == 0 {
                 break;
@@ -1372,34 +1350,32 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(checks.pending_count(), 0);
-        let records = checks.snapshot().unwrap();
+        let records = checks.snapshot()?;
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].kind, CheckKind::RustFmt);
         assert_eq!(records[1].kind, CheckKind::RustClippy);
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn oversized_check_diagnostic_cannot_keep_the_queue_pending() {
-        let (root, policy, worktree) = setup();
+    fn oversized_check_diagnostic_cannot_keep_the_queue_pending() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let runner: Arc<CheckRunner> =
             Arc::new(|_, _, _, _, _| Err(io::Error::other("x".repeat(MAX_JOURNAL_BYTES as usize))));
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
-        let id = checks
-            .enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        let id = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
         for _ in 0..200 {
             if checks.pending_count() == 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let records = checks.snapshot().unwrap();
+        let records = checks.snapshot()?;
         drop(checks);
-        let bytes = fs::read(root.join("checks/checks.json")).unwrap();
-        let persisted: CheckJournal = serde_json::from_slice(&bytes).unwrap();
-        fs::remove_dir_all(root).unwrap();
+        let bytes = fs::read(root.join("checks/checks.json"))?;
+        let persisted: CheckJournal = serde_json::from_slice(&bytes)?;
+        fs::remove_dir_all(root)?;
 
         assert_eq!(records[0].id, id);
         assert_eq!(records[0].status, CheckStatus::Failed);
@@ -1408,15 +1384,15 @@ mod tests {
         assert!(persisted.records[0]
             .error
             .as_deref()
-            .unwrap()
-            .contains("journal is full"));
+            .is_some_and(|error| error.contains("journal is full")));
+        Ok(())
     }
 
     #[test]
-    fn near_full_check_journal_refuses_to_enqueue_without_completion_space() {
-        let (root, policy, worktree) = setup();
+    fn near_full_check_journal_refuses_to_enqueue_without_completion_space() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let runner: Arc<CheckRunner> = Arc::new(|_, _, _, _, _| Err(io::Error::other("fixture")));
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
         let now = now_ms();
         let old = CheckRecord {
             id: 1,
@@ -1442,28 +1418,34 @@ mod tests {
             ],
             ..CheckJournal::default()
         };
-        let remaining = MAX_JOURNAL_BYTES as usize - serde_json::to_vec(&projected).unwrap().len();
-        let mut journal = checks.journal.lock().unwrap();
+        let remaining = MAX_JOURNAL_BYTES as usize
+            - serde_json::to_vec(&projected)
+                .map_err(io::Error::other)?
+                .len();
+        let mut journal = checks.journal.lock().map_err(lock_error)?;
         journal.next_id = 2;
         journal.records.push(CheckRecord {
             error: Some("x".repeat(remaining - 16)),
             ..old
         });
-        persist(&checks.root, &journal).unwrap();
+        persist(&checks.root, &journal)?;
         drop(journal);
 
         let result = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree);
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert_eq!(checks.snapshot().unwrap().len(), 1);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(checks.snapshot()?.len(), 1);
         assert_eq!(checks.pending_count(), 0);
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn pending_check_does_not_run_in_a_replacement_worktree() {
-        let (root, policy, worktree) = setup();
+    fn pending_check_does_not_run_in_a_replacement_worktree() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let release = Arc::new(AtomicBool::new(false));
         let gate = Arc::clone(&release);
         let runs = Arc::new(AtomicUsize::new(0));
@@ -1477,10 +1459,8 @@ mod tests {
             }
             Err(io::Error::other("fake check result"))
         });
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
-        checks
-            .enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
         for _ in 0..200 {
             if runs.load(Ordering::Relaxed) != 0 {
                 break;
@@ -1488,11 +1468,9 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(runs.load(Ordering::Relaxed), 1);
-        let queued = checks
-            .enqueue(1, HookPhase::Manual, CheckKind::RustClippy, &worktree)
-            .unwrap();
-        fs::rename(&worktree, root.join("original-worktree")).unwrap();
-        fs::create_dir(&worktree).unwrap();
+        let queued = checks.enqueue(1, HookPhase::Manual, CheckKind::RustClippy, &worktree)?;
+        fs::rename(&worktree, root.join("original-worktree"))?;
+        fs::create_dir(&worktree)?;
         release.store(true, Ordering::Release);
         for _ in 0..200 {
             if checks.pending_count() == 0 {
@@ -1500,30 +1478,34 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let records = checks.snapshot().unwrap();
+        let records = checks.snapshot()?;
         assert_eq!(checks.pending_count(), 0);
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
 
         assert_eq!(runs.load(Ordering::Relaxed), 1);
-        let rejected = records.iter().find(|record| record.id == queued).unwrap();
+        let rejected = records
+            .iter()
+            .find(|record| record.id == queued)
+            .ok_or_else(|| io::Error::other(format!("queued check {queued} is missing")))?;
         assert_eq!(rejected.status, CheckStatus::Failed);
-        assert!(rejected.error.as_deref().unwrap().contains("worktree"));
+        assert!(rejected
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("worktree")));
+        Ok(())
     }
 
     #[cfg(unix)]
     #[test]
-    fn recovery_resumes_only_verified_queued_checks_with_enabled_recipes() {
-        let (root, policy, worktree) = setup();
+    fn recovery_resumes_only_verified_queued_checks_with_enabled_recipes() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let checks_root = root.join("checks");
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&checks_root)
-            .unwrap();
-        let job = Job::open(1, fs::canonicalize(&worktree).unwrap()).unwrap();
+        fs::DirBuilder::new().mode(0o700).create(&checks_root)?;
+        let job = Job::open(1, fs::canonicalize(&worktree)?)?;
         let Some(identity) = job.identity() else {
-            fs::remove_dir_all(root).unwrap();
-            return;
+            fs::remove_dir_all(root)?;
+            return Ok(());
         };
         let mut replaced_identity = identity.clone();
         replaced_identity.inode ^= 1;
@@ -1568,7 +1550,7 @@ mod tests {
                 (5, identity),
             ]),
         };
-        persist(&checks_root, &journal).unwrap();
+        persist(&checks_root, &journal)?;
         let state = completed_edit(now_ms(), worktree);
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
@@ -1585,15 +1567,14 @@ mod tests {
                 state: &state,
                 recovered_incomplete_runs: false,
             }),
-        )
-        .unwrap();
+        )?;
         for _ in 0..200 {
             if queue.pending_count() == 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        let records = queue.snapshot().unwrap();
+        let records = queue.snapshot()?;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert_eq!(records[0].id, 1);
         assert_eq!(records[0].error.as_deref(), Some("fixture ran"));
@@ -1601,12 +1582,17 @@ mod tests {
         assert!(records[2..]
             .iter()
             .all(|record| record.status == CheckStatus::Interrupted));
-        assert!(queue.journal.lock().unwrap().queued_worktrees.is_empty());
+        assert!(queue
+            .journal
+            .lock()
+            .map_err(lock_error)?
+            .queued_worktrees
+            .is_empty());
         drop(queue);
 
         let mut ambiguous = journal;
         ambiguous.records[1].status = CheckStatus::Running;
-        persist(&checks_root, &ambiguous).unwrap();
+        persist(&checks_root, &ambiguous)?;
         let restarted = CheckQueue::open_with_runner_and_admission(
             &checks_root,
             policy,
@@ -1616,23 +1602,21 @@ mod tests {
                 state: &state,
                 recovered_incomplete_runs: false,
             }),
-        )
-        .unwrap();
+        )?;
         assert_eq!(restarted.pending_count(), 0);
         assert!(restarted
-            .snapshot()
-            .unwrap()
+            .snapshot()?
             .iter()
             .all(|record| record.status == CheckStatus::Interrupted));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         drop(restarted);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn restart_observes_an_edit_saved_before_the_hook_was_queued() {
-        let (root, policy, worktree) = setup();
+    fn restart_observes_an_edit_saved_before_the_hook_was_queued() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let checks_root = root.join("checks");
         let runner: Arc<CheckRunner> =
             Arc::new(|_, _, _, _, _| Err(io::Error::other("fixture ran")));
@@ -1648,18 +1632,18 @@ mod tests {
                     recovered_incomplete_runs: false,
                 }),
             )
-            .unwrap()
         };
-        let first = open(&initial);
+        let first = open(&initial)?;
         let mut finished = completed_edit(first.activated_ms, worktree.clone());
-        let mut checks = PostEditChecks::planned(&policy.post_edit).unwrap();
+        let mut checks = PostEditChecks::planned(&policy.post_edit)
+            .ok_or_else(|| io::Error::other("fixture has no configured post-edit checks"))?;
         checks.identify_worktree(&worktree);
         finished.runs[0].post_edit_checks = Some(checks);
         drop(first);
 
-        let reopened = open(&finished);
-        reopened.try_observe_post_edit(&finished).unwrap();
-        let records = reopened.snapshot().unwrap();
+        let reopened = open(&finished)?;
+        reopened.try_observe_post_edit(&finished)?;
+        let records = reopened.snapshot()?;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].task_id, 1);
         assert_eq!(records[0].hook, HookPhase::PostEdit);
@@ -1673,26 +1657,26 @@ mod tests {
         {
             // Simulate history eviction. Deduplication must survive without
             // the old check record in the journal.
-            let mut journal = reopened.journal.lock().unwrap();
+            let mut journal = reopened.journal.lock().map_err(lock_error)?;
             assert_eq!(journal.records[0].error.as_deref(), Some("fixture ran"));
             journal.records.clear();
-            persist(&checks_root, &journal).unwrap();
+            persist(&checks_root, &journal)?;
         }
         drop(reopened);
-        let reopened = open(&finished);
-        reopened.try_observe_post_edit(&finished).unwrap();
-        assert!(reopened.snapshot().unwrap().is_empty());
+        let reopened = open(&finished)?;
+        reopened.try_observe_post_edit(&finished)?;
+        assert!(reopened.snapshot()?.is_empty());
         drop(reopened);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[cfg(unix)]
     #[test]
-    fn restart_rejects_unobserved_hooks_for_a_replacement_worktree() {
-        let (root, policy, worktree) = setup();
+    fn restart_rejects_unobserved_hooks_for_a_replacement_worktree() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let checks_root = root.join("checks");
         let runner: Arc<CheckRunner> =
-            Arc::new(|_, _, _, _, _| panic!("check ran in a replaced checkout"));
+            Arc::new(|_, _, _, _, _| Err(io::Error::other("check ran in a replaced checkout")));
         let initial = crate::StudioState::default();
         let open = |state: &crate::StudioState| {
             CheckQueue::open_with_runner_and_admission(
@@ -1705,29 +1689,29 @@ mod tests {
                     recovered_incomplete_runs: false,
                 }),
             )
-            .unwrap()
         };
-        drop(open(&initial));
+        drop(open(&initial)?);
         let mut finished = completed_edit(now_ms(), worktree.clone());
-        let mut checks = PostEditChecks::planned(&policy.post_edit).unwrap();
+        let mut checks = PostEditChecks::planned(&policy.post_edit)
+            .ok_or_else(|| io::Error::other("fixture has no configured post-edit checks"))?;
         checks.identify_worktree(&worktree);
         finished.runs[0].post_edit_checks = Some(checks);
-        fs::rename(&worktree, root.join("original-checkout")).unwrap();
-        fs::create_dir(&worktree).unwrap();
+        fs::rename(&worktree, root.join("original-checkout"))?;
+        fs::create_dir(&worktree)?;
 
-        let reopened = open(&finished);
-        reopened.try_observe_post_edit(&finished).unwrap();
-        assert!(reopened.snapshot().unwrap().is_empty());
+        let reopened = open(&finished)?;
+        reopened.try_observe_post_edit(&finished)?;
+        assert!(reopened.snapshot()?.is_empty());
         drop(reopened);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn observer_does_not_requeue_a_post_edit_check_after_history_eviction() {
-        let (root, policy, worktree) = setup();
+    fn observer_does_not_requeue_a_post_edit_check_after_history_eviction() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
         let runner: Arc<CheckRunner> =
             Arc::new(|_, _, _, _, _| Err(io::Error::other("fake check result")));
-        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner).unwrap();
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
         let post_edit_record = CheckRecord {
             id: 1,
             task_id: 1,
@@ -1740,7 +1724,7 @@ mod tests {
             error: None,
         };
         {
-            let mut journal = checks.journal.lock().unwrap();
+            let mut journal = checks.journal.lock().map_err(lock_error)?;
             journal.records.push(post_edit_record.clone());
             journal
                 .records
@@ -1750,15 +1734,13 @@ mod tests {
                     ..post_edit_record.clone()
                 }));
             journal.next_id = MAX_RECORDS as u64 + 1;
-            persist(&checks.root, &journal).unwrap();
+            persist(&checks.root, &journal)?;
         }
         let state = completed_edit(checks.activated_ms, worktree.clone());
 
         checks.observe_post_edit(&state);
-        checks
-            .enqueue(1, HookPhase::Manual, CheckKind::RustTest, &worktree)
-            .unwrap();
-        assert!(checks.snapshot().unwrap().iter().all(|r| r.id != 1));
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustTest, &worktree)?;
+        assert!(checks.snapshot()?.iter().all(|r| r.id != 1));
 
         checks.observe_post_edit(&state);
         for _ in 0..200 {
@@ -1769,19 +1751,18 @@ mod tests {
         }
         assert_eq!(checks.pending_count(), 0);
         assert!(checks
-            .snapshot()
-            .unwrap()
+            .snapshot()?
             .iter()
             .all(|r| r.hook == HookPhase::Manual));
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn check_waits_for_active_agent_before_claiming_shared_slot() {
+    fn check_waits_for_active_agent_before_claiming_shared_slot() -> io::Result<()> {
         use crate::scheduler::AdmissionPolicy;
         use crate::{AgentRunner, Studio};
-        let (root, policy, worktree) = setup();
+        let (root, policy, worktree) = setup()?;
         let release_agent = Arc::new(AtomicBool::new(false));
         let agent_flag = Arc::clone(&release_agent);
         let agent: Arc<AgentRunner> = Arc::new(move |_, _, log_root, _, _| {
@@ -1800,13 +1781,13 @@ mod tests {
                 stderr_bytes: 0,
             })
         });
-        let studio = Arc::new(
-            Studio::open_with_runner_and_policy(&root, agent, AdmissionPolicy::single()).unwrap(),
-        );
-        let bot = studio
-            .add_bot("Tester", root.join("workspace"), root.join("profile"))
-            .unwrap();
-        let _id = studio.submit(bot, "Long running").unwrap();
+        let studio = Arc::new(Studio::open_with_runner_and_policy(
+            &root,
+            agent,
+            AdmissionPolicy::single(),
+        )?);
+        let bot = studio.add_bot("Tester", root.join("workspace"), root.join("profile"))?;
+        let _id = studio.submit(bot, "Long running")?;
         let for_checks = Arc::clone(&studio);
         let check_runner: Arc<CheckRunner> = Arc::new(|_, log_root, _, _, _| {
             let dir = log_root.join("test");
@@ -1827,32 +1808,29 @@ mod tests {
             check_runner,
             Some(Arc::new(move || for_checks.try_acquire_check_slot())),
             None,
-        )
-        .unwrap();
-        checks
-            .enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)
-            .unwrap();
+        )?;
+        checks.enqueue(1, HookPhase::PostEdit, CheckKind::RustFmt, &worktree)?;
         thread::sleep(Duration::from_millis(75));
-        assert_eq!(checks.snapshot().unwrap()[0].status, CheckStatus::Queued);
+        assert_eq!(checks.snapshot()?[0].status, CheckStatus::Queued);
         assert_eq!(studio.active_task_count(), 1);
         release_agent.store(true, Ordering::Release);
         for _ in 0..200 {
-            if checks.snapshot().unwrap()[0].status == CheckStatus::Succeeded {
+            if checks.snapshot()?[0].status == CheckStatus::Succeeded {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(checks.snapshot().unwrap()[0].status, CheckStatus::Succeeded);
+        assert_eq!(checks.snapshot()?[0].status, CheckStatus::Succeeded);
         assert!(!studio.is_active());
         drop(checks);
         drop(studio);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 
     #[test]
-    fn forbids_checking_arbitrary_paths_and_disabled_recipes() {
-        let (root, policy, worktree) = setup();
-        let checks = CheckQueue::open(root.join("checks"), policy).unwrap();
+    fn forbids_checking_arbitrary_paths_and_disabled_recipes() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let checks = CheckQueue::open(root.join("checks"), policy)?;
         assert!(checks
             .enqueue(2, HookPhase::Manual, CheckKind::RustFmt, &worktree)
             .is_err());
@@ -1860,6 +1838,6 @@ mod tests {
             .enqueue(1, HookPhase::PreMerge, CheckKind::RustTest, &worktree)
             .is_err());
         drop(checks);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)
     }
 }

@@ -1,15 +1,10 @@
 #![cfg(unix)]
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 
 //! Exercise the real standalone daemon, not merely an in-process IPC server.
 use kojora_studio::worker::WorkerClient;
 use kojora_studio::{AgentMode, AgentProvider, TaskStatus};
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -25,30 +20,30 @@ impl Drop for WorkerGuard {
 }
 
 #[test]
-fn worker_help_is_available_without_home() {
+fn worker_help_is_available_without_home() -> io::Result<()> {
     let result = Command::new(env!("CARGO_BIN_EXE_kojora-worker"))
         .arg("--help")
         .env_remove("HOME")
-        .output()
-        .unwrap();
+        .output()?;
     assert!(result.status.success());
-    let help = String::from_utf8(result.stdout).unwrap();
+    let help = String::from_utf8(result.stdout).map_err(io::Error::other)?;
     assert!(help.contains("--data-dir"));
     assert!(help.contains("--enable-checks"));
+    Ok(())
 }
 
 #[test]
-fn worker_process_runs_account_profiles_and_outlives_clients() {
+fn worker_process_runs_account_profiles_and_outlives_clients() -> io::Result<()> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .map_err(io::Error::other)?
         .as_nanos();
     // Leave space for the socket name under a long macOS temporary path.
     let root: PathBuf = std::env::temp_dir().join(format!("kjp-{}-{now:x}", std::process::id()));
-    fs::create_dir(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&root)?;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
     let bin_dir = root.join("bin");
-    fs::create_dir(&bin_dir).unwrap();
+    fs::create_dir(&bin_dir)?;
     let provider = bin_dir.join("claude");
     fs::write(
         &provider,
@@ -57,11 +52,10 @@ set -eu
 test -z "${ANTHROPIC_API_KEY+x}"
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "${CLAUDE_CONFIG_DIR##*/}"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(provider, fs::Permissions::from_mode(0o700)).unwrap();
+    )?;
+    fs::set_permissions(provider, fs::Permissions::from_mode(0o700))?;
     let workspace = root.join("workspace");
-    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&workspace)?;
 
     // The macOS launcher can already map more than 8 GiB of virtual space.
     let address_space_mib = if cfg!(target_os = "macos") {
@@ -73,7 +67,8 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}
     let child = Command::new(binary)
         .args([
             "--data-dir",
-            root.to_str().expect("UTF8 test directory"),
+            root.to_str()
+                .ok_or_else(|| io::Error::other("test directory is not UTF-8"))?,
             "--address-space-mib",
             &address_space_mib.to_string(),
             "--cpu-seconds",
@@ -85,8 +80,7 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .spawn()?;
     let mut guard = WorkerGuard(child);
 
     let socket = root.join("worker.sock");
@@ -100,60 +94,65 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}
             Err(_) => thread::sleep(Duration::from_millis(15)),
         }
     }
-    let client = client.expect("standalone worker must accept local connections");
-    let first_pid = client.status().unwrap().pid;
+    let client = client
+        .ok_or_else(|| io::Error::other("standalone worker must accept local connections"))?;
+    let first_pid = client.status()?.pid;
     assert_eq!(first_pid, guard.0.id());
-    assert_eq!(
-        client.status().unwrap().address_space_mib,
-        Some(address_space_mib)
-    );
-    assert_eq!(client.status().unwrap().cpu_seconds, Some(120));
-    assert!(client.snapshot().unwrap().bots.is_empty());
+    assert_eq!(client.status()?.address_space_mib, Some(address_space_mib));
+    assert_eq!(client.status()?.cpu_seconds, Some(120));
+    assert!(client.snapshot()?.bots.is_empty());
 
     let mut completed = Vec::new();
     for name in ["claude-personal", "claude-work"] {
         let profile = root.join(name);
-        fs::create_dir(&profile).unwrap();
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
-        let bot = client
-            .add_bot_with_provider(name, workspace.clone(), profile, AgentProvider::ClaudeCode)
-            .unwrap();
-        let task = client
-            .submit_with_mode(bot, "Verify account profile", AgentMode::Inspect)
-            .unwrap();
+        fs::create_dir(&profile)?;
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700))?;
+        let bot = client.add_bot_with_provider(
+            name,
+            workspace.clone(),
+            profile,
+            AgentProvider::ClaudeCode,
+        )?;
+        let task = client.submit_with_mode(bot, "Verify account profile", AgentMode::Inspect)?;
         for _ in 0..200 {
-            if client.status().unwrap().active_count == 0 {
+            if client.status()?.active_count == 0 {
                 break;
             }
             thread::sleep(Duration::from_millis(15));
         }
-        let state = client.snapshot().unwrap();
-        let record = state.tasks.iter().find(|record| record.id == task).unwrap();
+        let state = client.snapshot()?;
+        let record = state
+            .tasks
+            .iter()
+            .find(|record| record.id == task)
+            .ok_or_else(|| io::Error::other(format!("task {task} is missing")))?;
         assert_eq!(record.status, TaskStatus::Succeeded, "{:?}", state.runs);
         completed.push((task, name));
     }
 
     // Drop the first GUI-like client; the daemon and task store survive.
     drop(client);
-    let second = WorkerClient::connect(&socket).unwrap();
-    assert_eq!(second.status().unwrap().pid, first_pid);
-    let state = second.snapshot().unwrap();
+    let second = WorkerClient::connect(&socket)?;
+    assert_eq!(second.status()?.pid, first_pid);
+    let state = second.snapshot()?;
     assert_eq!(state.bots.len(), 2);
     assert_eq!(state.tasks.len(), 2);
     for (task, name) in completed {
-        let output = second.read_log_tail(task, false).unwrap();
+        let output = second.read_log_tail(task, false)?;
         assert_eq!(AgentProvider::ClaudeCode.extract_text(&output), name);
     }
-    second.shutdown().unwrap();
+    second.shutdown()?;
 
     for _ in 0..100 {
-        if let Some(status) = guard.0.try_wait().unwrap() {
+        if let Some(status) = guard.0.try_wait()? {
             assert!(status.success());
             assert!(!socket.exists());
-            fs::remove_dir_all(root).unwrap();
-            return;
+            fs::remove_dir_all(root)?;
+            return Ok(());
         }
         thread::sleep(Duration::from_millis(15));
     }
-    panic!("daemon did not exit after authenticated local shutdown");
+    Err(io::Error::other(
+        "daemon did not exit after authenticated local shutdown",
+    ))
 }
