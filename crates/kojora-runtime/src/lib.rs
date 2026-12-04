@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,9 @@ use rustix::process::{kill_process_group, Pid, Signal};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+
+const MAX_OUTPUT_LOG_BYTES: u64 = 8 * 1024 * 1024;
+const RETAINED_OUTPUT_LOG_BYTES: u64 = MAX_OUTPUT_LOG_BYTES / 2;
 
 /// A thread-safe, cloneable cancellation request. No PID is exposed to the UI.
 #[derive(Debug, Default, Clone)]
@@ -192,8 +195,8 @@ impl LocalExecutor {
         ensure_private_log_root(&spec.log_root)?;
         let run_dir = create_run_dir(&spec.log_root)?;
         let mut events = create_private_file(&run_dir.join("events.jsonl"))?;
-        let stdout_file = create_private_file(&run_dir.join("stdout.log"))?;
-        let stderr_file = create_private_file(&run_dir.join("stderr.log"))?;
+        let stdout_log = OutputLog::create(run_dir.join("stdout.log"))?;
+        let stderr_log = OutputLog::create(run_dir.join("stderr.log"))?;
         let timestamp = unix_ms()?;
         let started = Instant::now();
         let mut command = Command::new(&spec.program);
@@ -257,8 +260,8 @@ impl LocalExecutor {
                 "child process output pipes are unavailable",
             ));
         };
-        let stdout_thread = thread::spawn(move || drain_to_log(stdout, stdout_file));
-        let stderr_thread = thread::spawn(move || drain_to_log(stderr, stderr_file));
+        let stdout_thread = thread::spawn(move || drain_to_log(stdout, stdout_log));
+        let stderr_thread = thread::spawn(move || drain_to_log(stderr, stderr_log));
 
         let output_closed = || stdout_thread.is_finished() && stderr_thread.is_finished();
         let (status, cancelled) = match wait_child(&mut child, cancellation, output_closed) {
@@ -282,9 +285,16 @@ impl LocalExecutor {
         let exit_code = status
             .code()
             .map_or_else(|| "null".to_owned(), |code| code.to_string());
+        let truncated = |bytes: &io::Result<u64>| match bytes {
+            Ok(bytes) if *bytes > MAX_OUTPUT_LOG_BYTES => "true",
+            Ok(_) => "false",
+            Err(_) => "null",
+        };
+        let stdout_truncated = truncated(&stdout_result);
+        let stderr_truncated = truncated(&stderr_result);
         writeln!(
             events,
-            "{{\"schema_version\":1,\"event\":\"finished\",\"exit_code\":{exit_code},\"success\":{},\"cancelled\":{cancelled},\"duration_ms\":{}}}",
+            "{{\"schema_version\":1,\"event\":\"finished\",\"exit_code\":{exit_code},\"success\":{},\"cancelled\":{cancelled},\"duration_ms\":{},\"stdout_truncated\":{stdout_truncated},\"stderr_truncated\":{stderr_truncated}}}",
             status.success() && !cancelled,
             duration.as_millis()
         )?;
@@ -417,9 +427,69 @@ fn macos_group_has_no_live_process(group: Pid) -> bool {
         })
 }
 
+struct OutputLog {
+    file: File,
+    path: PathBuf,
+    retained: u64,
+}
+
+impl OutputLog {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        let file = create_private_file(&path)?;
+        Ok(Self {
+            file,
+            path,
+            retained: 0,
+        })
+    }
+
+    fn append(&mut self, chunk: &[u8]) -> io::Result<()> {
+        let size = chunk.len() as u64;
+        if self.retained + size <= MAX_OUTPUT_LOG_BYTES {
+            self.file.write_all(chunk)?;
+            self.retained += size;
+            return Ok(());
+        }
+
+        // Keep an ordered suffix and give subsequent chunks room to append.
+        // Existing readers keep their open file while new readers see the replacement.
+        let mut source = File::open(&self.path)?;
+        source.seek(SeekFrom::Start(self.retained - RETAINED_OUTPUT_LOG_BYTES))?;
+        let staging = self.path.with_extension("log.next");
+        let mut replacement = create_private_file(&staging)?;
+        let update = (|| {
+            let retained = io::copy(
+                &mut source.take(RETAINED_OUTPUT_LOG_BYTES),
+                &mut replacement,
+            )?;
+            if retained != RETAINED_OUTPUT_LOG_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "output log was shortened during rotation",
+                ));
+            }
+            replacement.write_all(chunk)?;
+            fs::rename(&staging, &self.path)
+        })();
+        if let Err(error) = update {
+            drop(replacement);
+            if let Err(cleanup) = fs::remove_file(&staging) {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("could not rotate output log ({error}) or remove its replacement ({cleanup})"),
+                ));
+            }
+            return Err(error);
+        }
+        self.file = replacement;
+        self.retained = RETAINED_OUTPUT_LOG_BYTES + size;
+        Ok(())
+    }
+}
+
 /// Fixed-size buffers keep log capture independent of total output volume.
 /// A failed log write must not stop draining a pipe while the child is running.
-fn drain_to_log(mut pipe: impl Read, mut log: File) -> io::Result<u64> {
+fn drain_to_log(mut pipe: impl Read, mut log: OutputLog) -> io::Result<u64> {
     let mut buffer = [0_u8; 16 * 1024];
     let mut total = 0_u64;
     let mut log_error = None;
@@ -430,9 +500,9 @@ fn drain_to_log(mut pipe: impl Read, mut log: File) -> io::Result<u64> {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        total += count as u64;
+        total = total.saturating_add(count as u64);
         if log_error.is_none() {
-            if let Err(error) = log.write_all(&buffer[..count]) {
+            if let Err(error) = log.append(&buffer[..count]) {
                 log_error = Some(error);
             }
         }
@@ -547,6 +617,80 @@ mod tests {
         assert!(events.contains("\"exit_code\":7"));
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn caps_output_logs_without_losing_recent_bytes_or_exit_status() -> io::Result<()> {
+        let root = test_root("bounded-output")?;
+        let limit = MAX_OUTPUT_LOG_BYTES;
+        let script = format!(
+            "head -c {limit} /dev/zero && printf x && \
+             head -c {limit} /dev/zero >&2 && exit 7"
+        );
+        let outcome = LocalExecutor.run(&request(&root, &script)?)?;
+        let stdout = fs::read(outcome.run_dir.join("stdout.log"))?;
+        let stderr = fs::read(outcome.run_dir.join("stderr.log"))?;
+        let events = fs::read_to_string(outcome.run_dir.join("events.jsonl"))?;
+        let run_entries = fs::read_dir(&outcome.run_dir)?.collect::<io::Result<Vec<_>>>()?;
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(outcome.exit_code, Some(7));
+        assert_eq!(outcome.stdout_bytes, limit + 1);
+        assert_eq!(outcome.stderr_bytes, limit);
+        assert!(stdout.len() as u64 <= limit, "stdout exceeded its cap");
+        assert!(stdout.ends_with(b"x"));
+        assert_eq!(stderr.len() as u64, limit);
+        assert!(events.contains("\"stdout_truncated\":true"));
+        assert!(events.contains("\"stderr_truncated\":false"));
+        assert_eq!(run_entries.len(), 3, "temporary log files must be removed");
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_a_log_keeps_open_readers_on_their_original_file() -> io::Result<()> {
+        let root = test_root("rotating-log")?;
+        ensure_private_log_root(&root)?;
+        let path = root.join("stdout.log");
+        let mut log = OutputLog::create(path.clone())?;
+        let chunk = [b'a'; 16 * 1024];
+        for _ in 0..(MAX_OUTPUT_LOG_BYTES / chunk.len() as u64) {
+            log.append(&chunk)?;
+        }
+        let mut original = File::open(&path)?;
+        original.seek(SeekFrom::End(-1))?;
+        log.append(b"b")?;
+
+        let mut previous_tail = [0];
+        original.read_exact(&mut previous_tail)?;
+        assert_eq!(&previous_tail, b"a");
+        assert_eq!(original.metadata()?.len(), MAX_OUTPUT_LOG_BYTES);
+        let current = fs::read(&path)?;
+        assert_eq!(current.len() as u64, RETAINED_OUTPUT_LOG_BYTES + 1);
+        assert!(current.ends_with(b"ab"));
+        drop(original);
+        drop(log);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn rotation_error_still_drains_input_and_preserves_the_existing_files() -> io::Result<()> {
+        let root = test_root("rotation-error")?;
+        ensure_private_log_root(&root)?;
+        let path = root.join("stdout.log");
+        let log = OutputLog::create(path.clone())?;
+        let staging = path.with_extension("log.next");
+        create_private_file(&staging)?.write_all(b"existing")?;
+        let mut pipe = io::repeat(b'a').take(MAX_OUTPUT_LOG_BYTES + 32 * 1024);
+        let result = drain_to_log(&mut pipe, log);
+
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(pipe.limit(), 0);
+        assert_eq!(fs::metadata(path)?.len(), MAX_OUTPUT_LOG_BYTES);
+        assert_eq!(fs::read(staging)?, b"existing");
+        fs::remove_dir_all(root)
     }
 
     #[test]
