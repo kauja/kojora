@@ -578,28 +578,33 @@ impl CheckQueue {
 
     /// Return a bounded tail of a check log, never the entire compiler output.
     pub fn read_log_tail(&self, check_id: u64, stderr: bool) -> io::Result<String> {
-        let run_dir = self
-            .journal
-            .lock()
-            .map_err(lock_error)?
-            .records
-            .iter()
-            .find(|r| r.id == check_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "check not found"))?
-            .run_dir
-            .clone();
+        let (status, recorded) = {
+            let journal = self.journal.lock().map_err(lock_error)?;
+            let record = journal
+                .records
+                .iter()
+                .find(|r| r.id == check_id)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "check not found"))?;
+            (record.status, record.run_dir.clone())
+        };
+        let log_root = check_log_root(&self.root, check_id);
+        let run_dir = match recorded {
+            Some(path) if !path.starts_with(&log_root) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "check log location is outside its private run directory",
+                ));
+            }
+            Some(path) => Some(path),
+            None if status == CheckStatus::Queued => None,
+            // A running or interrupted check can have output before saving a run directory.
+            None => crate::latest_log_directory(&log_root)?,
+        };
         let Some(run_dir) = run_dir else {
             return Ok(String::new());
         };
-        let prefix = self.root.join("runs").join(format!("check-{check_id}"));
-        if !run_dir.starts_with(&prefix) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "check log location is outside its private run directory",
-            ));
-        }
         let name = if stderr { "stderr.log" } else { "stdout.log" };
-        crate::tail_file(&run_dir.join(name), 32 * 1024)
+        crate::tail_file(&run_dir.join(name), crate::MAX_LOG_TAIL_BYTES)
     }
 
     pub fn snapshot(&self) -> io::Result<Vec<CheckRecord>> {
@@ -958,7 +963,7 @@ fn execute_job(
 
     let token = &job.token;
     let timeout = Duration::from_secs(policy.timeout_secs);
-    let log_root = root.join("runs").join(format!("check-{}", job.id));
+    let log_root = check_log_root(root, job.id);
     let outcome = thread::scope(|scope| {
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let watcher = thread::Builder::new()
@@ -1050,6 +1055,10 @@ fn finish_check(
         }
     }
     *journal = proposed;
+}
+
+fn check_log_root(root: &Path, check_id: u64) -> PathBuf {
+    root.join("runs").join(format!("check-{check_id}"))
 }
 
 fn execute_builtin(
@@ -1559,6 +1568,56 @@ mod tests {
         assert_eq!(prior.records[0].status, CheckStatus::Running);
         drop(checks);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn running_and_failed_checks_expose_bounded_log_tails() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let (written, ready) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&release);
+        let runner: Arc<CheckRunner> = Arc::new(move |_, log_root, _, token, _| {
+            let run = log_root.join("result");
+            fs::create_dir_all(&run)?;
+            fs::write(
+                run.join("stdout.log"),
+                format!("earlier output{}", "x".repeat(crate::MAX_LOG_TAIL_BYTES)),
+            )?;
+            fs::write(run.join("stderr.log"), "check diagnostic")?;
+            written.send(()).map_err(io::Error::other)?;
+            while !gate.load(Ordering::Acquire) && !token.is_cancelled() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(io::Error::other("check failed after writing logs"))
+        });
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        let id = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+        ready
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(io::Error::other)?;
+
+        let running = checks.snapshot();
+        let stdout = checks.read_log_tail(id, false);
+        let stderr = checks.read_log_tail(id, true);
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while checks.pending_count() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let finished = checks.snapshot()?;
+        let saved_stderr = checks.read_log_tail(id, true)?;
+        drop(checks);
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(running?[0].status, CheckStatus::Running);
+        let stdout = stdout?;
+        assert_eq!(stdout.len(), crate::MAX_LOG_TAIL_BYTES);
+        assert!(stdout.bytes().all(|byte| byte == b'x'));
+        assert_eq!(stderr?, "check diagnostic");
+        assert_eq!(finished[0].status, CheckStatus::Failed);
+        assert!(finished[0].run_dir.is_none());
+        assert_eq!(saved_stderr, "check diagnostic");
+        Ok(())
     }
 
     #[test]
