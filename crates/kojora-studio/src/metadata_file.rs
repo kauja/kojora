@@ -1,11 +1,28 @@
+use serde::de::DeserializeOwned;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 const STAGING_ATTEMPTS: u8 = 16;
+
+pub(super) fn read_json<T: DeserializeOwned>(source: impl Read, limit: u64) -> io::Result<T> {
+    let mut bytes = Vec::new();
+    // Check for an extra byte even when the file passed an earlier metadata check.
+    let length = source
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if length as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "metadata file exceeds size limit",
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
 pub(super) fn replace(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let destination = root.join(name);
@@ -50,6 +67,21 @@ fn staging_path(root: &Path, name: &str, slot: u8) -> PathBuf {
 mod tests {
     use super::*;
     use crate::tests::temporary_root;
+
+    #[test]
+    fn json_read_enforces_the_byte_limit_even_with_valid_trailing_whitespace() -> io::Result<()> {
+        let data = b"null ";
+        assert_eq!(read_json::<Option<u64>>(&data[..], 5)?, None);
+
+        let mut oversized = &b"null   "[..];
+        let result = read_json::<Option<u64>>(&mut oversized, 5);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(oversized, b" ");
+        Ok(())
+    }
 
     #[test]
     fn replaces_metadata_without_removing_an_occupied_staging_file() -> io::Result<()> {

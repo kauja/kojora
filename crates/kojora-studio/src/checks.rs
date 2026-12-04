@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -465,10 +465,7 @@ impl CheckQueue {
                         "checks journal must belong to the current user (mode 0600)",
                     ));
                 }
-                let file = File::open(&path)?;
-                let mut data = Vec::new();
-                file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut data)?;
-                serde_json::from_slice(&data).map_err(io::Error::other)?
+                crate::metadata_file::read_json(File::open(&path)?, MAX_JOURNAL_BYTES)?
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => CheckJournal::default(),
             Err(error) => return Err(error),
@@ -1286,6 +1283,23 @@ mod tests {
         assert!(queue.snapshot()?.is_empty());
         drop(queue);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn malformed_journal_is_reported_as_invalid_data() -> io::Result<()> {
+        let root = crate::tests::temporary_root("malformed-check-journal")?;
+        let data = b"{not a valid journal}";
+        write_journal(&root, data)?;
+        let result = CheckQueue::open(&root, CheckPolicy::default());
+        let unchanged = fs::read(root.join("checks.json"))?;
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(unchanged, data);
+        Ok(())
     }
 
     #[test]
