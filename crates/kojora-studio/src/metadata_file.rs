@@ -1,4 +1,5 @@
 use serde::de::DeserializeOwned;
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,35 @@ pub(super) fn read_json<T: DeserializeOwned>(source: impl Read, limit: u64) -> i
     }
     serde_json::from_slice(&bytes)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+pub(super) fn validate_ids(
+    source: &str,
+    next_id: u64,
+    ids: impl IntoIterator<Item = u64>,
+) -> io::Result<()> {
+    if next_id == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{source} has a zero next ID"),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !(1..next_id).contains(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{source} ID {id} must be positive and below next ID {next_id}"),
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{source} contains duplicate ID {id}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn replace(root: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -67,6 +97,21 @@ fn staging_path(root: &Path, name: &str, slot: u8) -> PathBuf {
 mod tests {
     use super::*;
     use crate::tests::temporary_root;
+
+    #[test]
+    fn allocated_ids_allow_gaps_and_check_cursor_boundaries() -> io::Result<()> {
+        validate_ids("fixture", 1, [])?;
+        validate_ids("fixture", u64::MAX, [1, u64::MAX - 1])?;
+        let malformed: [(u64, &[u64]); 3] = [(0, &[]), (2, &[0]), (u64::MAX, &[u64::MAX])];
+        for (next, ids) in malformed {
+            let error = validate_ids("fixture", next, ids.iter().copied()).err();
+            assert_eq!(
+                error.map(|error| error.kind()),
+                Some(io::ErrorKind::InvalidData)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn json_read_enforces_the_byte_limit_even_with_valid_trailing_whitespace() -> io::Result<()> {

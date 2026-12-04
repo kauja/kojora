@@ -470,6 +470,11 @@ impl CheckQueue {
             Err(error) if error.kind() == io::ErrorKind::NotFound => CheckJournal::default(),
             Err(error) => return Err(error),
         };
+        crate::metadata_file::validate_ids(
+            "check journal",
+            journal.next_id,
+            journal.records.iter().map(|record| record.id),
+        )?;
         // A previously started check could still be alive after a Worker crash.
         let recovery_state = startup
             .as_ref()
@@ -1292,6 +1297,39 @@ mod tests {
         assert!(queue.snapshot()?.is_empty());
         drop(queue);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_when_opening_check_history() -> io::Result<()> {
+        let root = crate::tests::temporary_root("duplicate-check-ids")?;
+        let record = CheckRecord {
+            id: 2,
+            task_id: 1,
+            hook: HookPhase::Manual,
+            kind: CheckKind::RustFmt,
+            status: CheckStatus::Succeeded,
+            created_ms: 1,
+            finished_ms: Some(2),
+            run_dir: None,
+            error: None,
+        };
+        let journal = CheckJournal {
+            next_id: 4,
+            records: vec![record.clone(), record],
+            ..CheckJournal::default()
+        };
+        let bytes = serde_json::to_vec(&journal).map_err(io::Error::other)?;
+        write_journal(&root, &bytes)?;
+        let error = CheckQueue::open(&root, CheckPolicy::default()).err();
+        let saved = fs::read(root.join("checks.json"))?;
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(saved, bytes);
+        Ok(())
     }
 
     #[test]
