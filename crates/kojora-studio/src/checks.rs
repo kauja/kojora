@@ -342,6 +342,8 @@ pub struct CheckQueue {
     journal: Arc<Mutex<CheckJournal>>,
     observer: Arc<Mutex<()>>,
     started_at_task: Option<u64>,
+    // Drop this before the job sender so a closed queue cannot start buffered work.
+    _shutdown_sender: mpsc::SyncSender<()>,
     sender: mpsc::Sender<Job>,
 }
 
@@ -536,6 +538,7 @@ impl CheckQueue {
         }
         let journal = Arc::new(Mutex::new(journal));
         let activated_ms = now_ms();
+        let (shutdown_sender, shutdown) = mpsc::sync_channel(0);
         let (sender, receiver) = mpsc::channel::<Job>();
         for job in ready {
             sender
@@ -549,12 +552,16 @@ impl CheckQueue {
             .name("kojora-check-queue".to_owned())
             .spawn(move || {
                 while let Ok(job) = receiver.recv() {
+                    if queue_is_closed(&shutdown) {
+                        break;
+                    }
                     execute_job(
                         &worker_root,
                         &worker_policy,
                         &shared,
                         &*runner,
                         admission.as_deref(),
+                        &shutdown,
                         job,
                     );
                 }
@@ -566,6 +573,7 @@ impl CheckQueue {
             journal,
             observer: Arc::new(Mutex::new(())),
             started_at_task,
+            _shutdown_sender: shutdown_sender,
             sender,
         })
     }
@@ -868,21 +876,37 @@ impl CheckQueue {
     }
 }
 
+fn queue_is_closed(shutdown: &mpsc::Receiver<()>) -> bool {
+    matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+}
+
 fn execute_job(
     root: &Path,
     policy: &CheckPolicy,
     shared: &Arc<Mutex<CheckJournal>>,
     runner: &CheckRunner,
     admission: Option<&CheckAdmission>,
+    shutdown: &mpsc::Receiver<()>,
     job: Job,
 ) {
     // Common admission gate: once claimed, no new agent may launch until
     // check completion. While agents are active, keep this check queued.
     let _permit = if let Some(try_claim) = admission {
         loop {
-            match try_claim() {
+            let claim = try_claim();
+            if queue_is_closed(shutdown) {
+                return;
+            }
+            match claim {
                 Ok(Some(permit)) => break Some(permit),
-                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    if !matches!(
+                        shutdown.recv_timeout(Duration::from_millis(100)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return;
+                    }
+                }
                 Err(error) => {
                     if let Ok(mut state) = shared.lock() {
                         finish_check(
@@ -905,6 +929,9 @@ fn execute_job(
         Ok(v) => v,
         Err(_) => return,
     };
+    if queue_is_closed(shutdown) {
+        return;
+    }
     let Some(record) = guard.records.iter().find(|r| r.id == job.id) else {
         return;
     };
@@ -2019,6 +2046,126 @@ mod tests {
         drop(checks);
         drop(studio);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn dropping_the_last_queue_handle_releases_a_waiting_worker() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let checks_root = root.join("checks");
+        let (polled_tx, polled_rx) = mpsc::sync_channel(1);
+        let (lifetime_tx, lifetime_rx) = mpsc::sync_channel::<()>(0);
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_worker = Arc::clone(&abort);
+        let start = Instant::now();
+        let admission: Arc<CheckAdmission> = Arc::new(move || {
+            // The worker owns the only sender for this lifetime notification.
+            let _alive = &lifetime_tx;
+            let _ = polled_tx.try_send(());
+            if abort_worker.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(5) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "test admission stopped",
+                ));
+            }
+            Ok(None)
+        });
+        let checks = CheckQueue::open_with_runner_and_admission(
+            &checks_root,
+            policy,
+            Arc::new(|_, _, _, _, _| Err(io::Error::other("waiting check ran"))),
+            Some(admission),
+            None,
+        )?;
+        let remaining = checks.clone();
+        let id = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+        polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        drop(checks);
+        polled_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        assert_eq!(remaining.snapshot()?[0].status, CheckStatus::Queued);
+
+        drop(remaining);
+        let exited = matches!(
+            lifetime_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        if !exited {
+            abort.store(true, Ordering::Release);
+            assert_eq!(
+                lifetime_rx.recv_timeout(Duration::from_secs(2)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+        let durable: CheckJournal =
+            serde_json::from_slice(&fs::read(checks_root.join("checks.json"))?)?;
+        fs::remove_dir_all(root)?;
+        assert!(exited, "worker kept waiting without a queue handle");
+        assert_eq!(durable.records[0].id, id);
+        assert_eq!(durable.records[0].status, CheckStatus::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn closing_the_queue_leaves_buffered_checks_for_recovery() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let checks_root = root.join("checks");
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (lifetime_tx, lifetime_rx) = mpsc::sync_channel::<()>(0);
+        let release = Arc::new(AtomicBool::new(false));
+        let release_worker = Arc::clone(&release);
+        let runner: Arc<CheckRunner> = Arc::new(move |_, log_root, kind, _, _| {
+            let _alive = &lifetime_tx;
+            if kind != CheckKind::RustFmt {
+                return Err(io::Error::other("buffered check ran after close"));
+            }
+            started_tx
+                .try_send(())
+                .map_err(|_| io::Error::other("test did not receive check start"))?;
+            let start = Instant::now();
+            while !release_worker.load(Ordering::Acquire) {
+                if start.elapsed() > Duration::from_secs(5) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test did not release running check",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::create_dir_all(log_root)?;
+            Ok(RunOutcome {
+                run_dir: log_root.to_owned(),
+                exit_code: Some(0),
+                success: true,
+                cancelled: false,
+                duration: start.elapsed(),
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+            })
+        });
+        let checks = CheckQueue::open_with_runner(&checks_root, policy, runner)?;
+        let running = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+        let buffered = checks.enqueue(1, HookPhase::Manual, CheckKind::RustClippy, &worktree)?;
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(io::Error::other)?;
+        drop(checks);
+        release.store(true, Ordering::Release);
+        assert_eq!(
+            lifetime_rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+
+        let durable: CheckJournal =
+            serde_json::from_slice(&fs::read(checks_root.join("checks.json"))?)?;
+        fs::remove_dir_all(root)?;
+        assert_eq!(durable.records[0].id, running);
+        assert_eq!(durable.records[0].status, CheckStatus::Succeeded);
+        assert_eq!(durable.records[1].id, buffered);
+        assert_eq!(durable.records[1].status, CheckStatus::Queued);
+        Ok(())
     }
 
     #[test]
