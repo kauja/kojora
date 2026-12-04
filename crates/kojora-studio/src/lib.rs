@@ -2,6 +2,7 @@
 //! No UI framework is used here. Admission and execution are independent of the provider.
 
 pub mod checks;
+mod metadata_file;
 pub mod scheduler;
 #[cfg(unix)]
 pub mod worker;
@@ -19,7 +20,7 @@ use kojora_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1121,28 +1122,14 @@ fn persist(root: &Path, state: &StudioState) -> io::Result<()> {
 }
 
 fn write_state(root: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = root.join(format!("state-{}-{}.tmp", std::process::id(), unix_ms()?));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    metadata_file::replace(root, "state.json", bytes)?;
+    // After rename, the new file is already visible. A directory sync
+    // failure must not roll back the shared in-memory metadata.
     #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&tmp)?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, root.join("state.json"))?;
-        // After rename, the new file is already visible. A directory sync
-        // failure must not roll back the shared in-memory metadata.
-        #[cfg(unix)]
-        if let Err(error) = File::open(root).and_then(|dir| dir.sync_all()) {
-            eprintln!("warning: studio state was replaced but directory sync failed: {error}");
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if let Err(error) = File::open(root).and_then(|dir| dir.sync_all()) {
+        eprintln!("warning: studio state was replaced but directory sync failed: {error}");
     }
-    result
+    Ok(())
 }
 
 fn unix_ms() -> io::Result<u64> {
@@ -1161,7 +1148,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn temporary_root(label: &str) -> io::Result<PathBuf> {
+    pub(super) fn temporary_root(label: &str) -> io::Result<PathBuf> {
         let path = std::env::temp_dir().join(format!(
             "kojora-studio-{label}-{}-{}",
             std::process::id(),
