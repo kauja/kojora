@@ -105,28 +105,33 @@ enum Response {
     Error { kind: String, message: String },
 }
 
+const IPC_ERROR_KINDS: &[(io::ErrorKind, &str)] = &[
+    (io::ErrorKind::NotFound, "not_found"),
+    (io::ErrorKind::AlreadyExists, "already_exists"),
+    (io::ErrorKind::WouldBlock, "busy"),
+    (io::ErrorKind::InvalidInput, "invalid_input"),
+    (io::ErrorKind::InvalidData, "invalid_data"),
+    (io::ErrorKind::PermissionDenied, "permission_denied"),
+    (io::ErrorKind::ConnectionRefused, "connection_refused"),
+    (io::ErrorKind::Interrupted, "interrupted"),
+    (io::ErrorKind::BrokenPipe, "broken_pipe"),
+    (io::ErrorKind::StorageFull, "storage_full"),
+    (io::ErrorKind::TimedOut, "timed_out"),
+    (io::ErrorKind::Unsupported, "unsupported"),
+];
+
 fn kind_name(kind: io::ErrorKind) -> &'static str {
-    match kind {
-        io::ErrorKind::NotFound => "not_found",
-        io::ErrorKind::WouldBlock => "busy",
-        io::ErrorKind::InvalidInput => "invalid_input",
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::TimedOut => "timed_out",
-        io::ErrorKind::Unsupported => "unsupported",
-        _ => "other",
-    }
+    IPC_ERROR_KINDS
+        .iter()
+        .find_map(|&(candidate, name)| (candidate == kind).then_some(name))
+        .unwrap_or("other")
 }
 
-fn decode_error(kind: &str, message: String) -> io::Error {
-    let kind = match kind {
-        "not_found" => io::ErrorKind::NotFound,
-        "busy" => io::ErrorKind::WouldBlock,
-        "invalid_input" => io::ErrorKind::InvalidInput,
-        "permission_denied" => io::ErrorKind::PermissionDenied,
-        "timed_out" => io::ErrorKind::TimedOut,
-        "unsupported" => io::ErrorKind::Unsupported,
-        _ => io::ErrorKind::Other,
-    };
+fn decode_error(name: &str, message: String) -> io::Error {
+    let kind = IPC_ERROR_KINDS
+        .iter()
+        .find_map(|&(kind, candidate)| (candidate == name).then_some(kind))
+        .unwrap_or(io::ErrorKind::Other);
     io::Error::new(kind, message)
 }
 
@@ -1487,6 +1492,43 @@ mod tests {
         result?;
         assert!(connected.is_some());
         assert!(socket_removed);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_errors_keep_their_io_kind_through_ipc() -> io::Result<()> {
+        let cases = [
+            (io::ErrorKind::NotFound, "not_found"),
+            (io::ErrorKind::AlreadyExists, "already_exists"),
+            (io::ErrorKind::WouldBlock, "busy"),
+            (io::ErrorKind::InvalidInput, "invalid_input"),
+            (io::ErrorKind::InvalidData, "invalid_data"),
+            (io::ErrorKind::PermissionDenied, "permission_denied"),
+            (io::ErrorKind::ConnectionRefused, "connection_refused"),
+            (io::ErrorKind::Interrupted, "interrupted"),
+            (io::ErrorKind::BrokenPipe, "broken_pipe"),
+            (io::ErrorKind::StorageFull, "storage_full"),
+            (io::ErrorKind::TimedOut, "timed_out"),
+            (io::ErrorKind::Unsupported, "unsupported"),
+        ];
+        for (expected, tag) in cases {
+            let (server, mut client) = UnixStream::pair()?;
+            assert!(!reply(
+                server,
+                Err(io::Error::new(expected, "fixture error"))
+            )?);
+            let Response::Error { kind, message } = receive(&mut client, MAX_RESPONSE)? else {
+                return Err(io::Error::other("worker did not send an error response"));
+            };
+            assert_eq!(kind, tag);
+            let decoded = decode_error(&kind, message);
+            assert_eq!(decoded.kind(), expected);
+            assert_eq!(decoded.to_string(), "fixture error");
+        }
+
+        let decoded = decode_error("future_kind", "detail from newer worker".to_owned());
+        assert_eq!(decoded.kind(), io::ErrorKind::Other);
+        assert_eq!(decoded.to_string(), "detail from newer worker");
         Ok(())
     }
 
