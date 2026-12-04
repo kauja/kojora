@@ -1053,6 +1053,13 @@ fn read_state(root: &Path) -> io::Result<StudioState> {
             "unknown studio schema version",
         ));
     }
+    let allocated_ids = state
+        .bots
+        .iter()
+        .map(|bot| bot.id)
+        .chain(state.tasks.iter().map(|task| task.id))
+        .chain(state.runs.iter().flat_map(|run| [run.id, run.session_id]));
+    metadata_file::validate_ids("Studio state", state.next_id, allocated_ids)?;
     Ok(state)
 }
 
@@ -1577,6 +1584,34 @@ mod tests {
         drop(inherited);
         fs::remove_dir_all(root)?;
         assert!(reopened.is_ok(), "reopen failed: {:?}", reopened.err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_stale_id_cursor_when_opening_studio() -> io::Result<()> {
+        let root = temporary_root("stale-studio-id")?;
+        let state = StudioState {
+            next_id: 4,
+            bots: vec![BotRecord {
+                id: 4,
+                name: "Existing account".into(),
+                workspace: root.join("project"),
+                profile_dir: root.join("profile"),
+                provider: AgentProvider::Codex,
+            }],
+            ..StudioState::default()
+        };
+        let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+        write_state(&root, &bytes)?;
+        let error = Studio::open_with_runner(&root, fake_runner()).err();
+        let saved = fs::read(root.join("state.json"))?;
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(
+            error.map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        assert_eq!(saved, bytes);
         Ok(())
     }
 
