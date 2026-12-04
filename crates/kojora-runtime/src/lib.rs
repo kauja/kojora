@@ -1,6 +1,8 @@
 //! Minimal, synchronous, headless command execution for trusted callers.
 //! This is not an agent adapter, daemon, sandbox, or resource controller.
 
+mod log_history;
+
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -143,7 +145,18 @@ pub trait Executor {
 }
 
 #[derive(Debug, Default)]
-pub struct LocalExecutor;
+pub struct LocalExecutor<'a> {
+    log_history: Option<&'a Path>,
+}
+
+impl<'a> LocalExecutor<'a> {
+    /// Share a history budget across log roots directly beneath this directory.
+    pub fn with_log_history(directory: &'a Path) -> Self {
+        Self {
+            log_history: Some(directory),
+        }
+    }
+}
 
 /// Executor variant that explicitly clears inherited environment variables.
 pub trait IsolatedExecutor {
@@ -183,7 +196,7 @@ pub trait IsolatedExecutor {
     }
 }
 
-impl LocalExecutor {
+impl LocalExecutor<'_> {
     fn execute(
         &self,
         spec: &RunSpec,
@@ -192,9 +205,9 @@ impl LocalExecutor {
         limits: ProcessLimits,
     ) -> io::Result<RunOutcome> {
         limits.validate()?;
-        ensure_private_log_root(&spec.log_root)?;
-        let run_dir = create_run_dir(&spec.log_root)?;
-        let mut events = create_private_file(&run_dir.join("events.jsonl"))?;
+        let history = self.log_history.unwrap_or(&spec.log_root);
+        let (run_dir, mut events, _reservation) =
+            log_history::reserve_run(history, &spec.log_root)?;
         let stdout_log = OutputLog::create(run_dir.join("stdout.log"))?;
         let stderr_log = OutputLog::create(run_dir.join("stderr.log"))?;
         let timestamp = unix_ms()?;
@@ -312,13 +325,13 @@ impl LocalExecutor {
     }
 }
 
-impl Executor for LocalExecutor {
+impl Executor for LocalExecutor<'_> {
     fn run(&self, spec: &RunSpec) -> io::Result<RunOutcome> {
         self.execute(spec, None, None, ProcessLimits::default())
     }
 }
 
-impl IsolatedExecutor for LocalExecutor {
+impl IsolatedExecutor for LocalExecutor<'_> {
     fn run_isolated(
         &self,
         spec: &RunSpec,
@@ -581,7 +594,7 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn test_root(name: &str) -> io::Result<PathBuf> {
+    pub(super) fn test_root(name: &str) -> io::Result<PathBuf> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -601,7 +614,7 @@ mod tests {
     #[test]
     fn captures_output_and_exit_status() -> io::Result<()> {
         let root = test_root("output")?;
-        let outcome = LocalExecutor.run(&request(
+        let outcome = LocalExecutor::default().run(&request(
             &root,
             "printf 'hello'; printf 'error' >&2; exit 7",
         )?)?;
@@ -627,7 +640,7 @@ mod tests {
             "head -c {limit} /dev/zero && printf x && \
              head -c {limit} /dev/zero >&2 && exit 7"
         );
-        let outcome = LocalExecutor.run(&request(&root, &script)?)?;
+        let outcome = LocalExecutor::default().run(&request(&root, &script)?)?;
         let stdout = fs::read(outcome.run_dir.join("stdout.log"))?;
         let stderr = fs::read(outcome.run_dir.join("stderr.log"))?;
         let events = fs::read_to_string(outcome.run_dir.join("events.jsonl"))?;
@@ -700,7 +713,7 @@ mod tests {
         spec.args.push(OsString::from("ignored-zero"));
         spec.args
             .push(OsStr::new("one; echo INJECTED").to_os_string());
-        let outcome = LocalExecutor.run(&spec)?;
+        let outcome = LocalExecutor::default().run(&spec)?;
         assert!(outcome.success);
         assert_eq!(
             fs::read(outcome.run_dir.join("stdout.log"))?,
@@ -715,7 +728,7 @@ mod tests {
         let root = test_root("mode")?;
         fs::create_dir(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
-        let result = LocalExecutor.run(&request(&root, "true")?);
+        let result = LocalExecutor::default().run(&request(&root, "true")?);
         assert_eq!(
             result.err().map(|error| error.kind()),
             Some(io::ErrorKind::PermissionDenied)
@@ -732,7 +745,7 @@ mod tests {
             "printf '%s' \"${HOME:-missing}:${KOJORA_TEST_VALUE:-missing}\"",
         )?;
         spec.program = OsString::from("/bin/sh");
-        let outcome = LocalExecutor.run_isolated(
+        let outcome = LocalExecutor::default().run_isolated(
             &spec,
             &[(
                 OsString::from("KOJORA_TEST_VALUE"),
@@ -755,8 +768,9 @@ mod tests {
         let request = request(&root, "trap '' TERM; sleep 15 & wait")?;
         let copy = token.clone();
         let start = Instant::now();
-        let worker =
-            thread::spawn(move || LocalExecutor.run_isolated_cancellable(&request, &[], &copy));
+        let worker = thread::spawn(move || {
+            LocalExecutor::default().run_isolated_cancellable(&request, &[], &copy)
+        });
         thread::sleep(Duration::from_millis(250));
         token.cancel();
         let outcome = worker
@@ -781,8 +795,9 @@ mod tests {
             .extend([OsString::from("test"), ready.clone().into_os_string()]);
         let token = CancellationToken::default();
         let copy = token.clone();
-        let worker =
-            thread::spawn(move || LocalExecutor.run_isolated_cancellable(&request, &[], &copy));
+        let worker = thread::spawn(move || {
+            LocalExecutor::default().run_isolated_cancellable(&request, &[], &copy)
+        });
         let startup = Instant::now();
         while !ready.exists() && startup.elapsed() < Duration::from_secs(3) {
             thread::sleep(Duration::from_millis(10));
@@ -804,8 +819,11 @@ mod tests {
     fn finished_process_is_not_marked_cancelled() -> io::Result<()> {
         let root = test_root("not-cancelled")?;
         let token = CancellationToken::default();
-        let outcome =
-            LocalExecutor.run_isolated_cancellable(&request(&root, "printf ok")?, &[], &token)?;
+        let outcome = LocalExecutor::default().run_isolated_cancellable(
+            &request(&root, "printf ok")?,
+            &[],
+            &token,
+        )?;
         assert!(outcome.success);
         assert!(!outcome.cancelled);
         assert_eq!(fs::read(outcome.run_dir.join("stdout.log"))?, b"ok");
@@ -851,7 +869,7 @@ mod tests {
         } else {
             r#"test "$(ulimit -St)" = 10 && test "$(ulimit -Ht)" = 10 && printf bounded"#
         };
-        let outcome = LocalExecutor.run_isolated_limited(
+        let outcome = LocalExecutor::default().run_isolated_limited(
             &request(&root, script)?,
             &[],
             &token,
@@ -875,7 +893,7 @@ mod tests {
             cwd: std::env::current_dir()?,
             log_root: root.clone(),
         };
-        let result = LocalExecutor.run(&spec);
+        let result = LocalExecutor::default().run(&spec);
         assert_eq!(
             result.err().map(|error| error.kind()),
             Some(io::ErrorKind::NotFound)

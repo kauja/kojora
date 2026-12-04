@@ -23,9 +23,11 @@ When a stream exceeds 8 MiB, the runner replaces its log with the most recent 4 
 
 On Unix the log root must be private (mode 0700). Per-run directories use mode 0700 and files mode 0600. Existing roots with broader permissions are rejected. `.kojora/` is gitignored.
 
+Each log history directory has a budget of 1 GiB of file contents and 16,384 entries. Existing files count by their logical size. During execution, each run reserves 25 MiB to account for both output logs and temporary files used during rotation. When the history has insufficient room for another reservation, the runner reports a storage-full error before launching the command. Completed logs stay available.
+
 ## Security and limitations
 
-**Execute only trusted commands.** This is not a sandbox. The output limit applies to each run. Run history can still grow until you remove old records. There are no process-tree metrics, API authentication, PTY, timeout, cancellation protocol, daemon reconnect, or session resume. Children inherit the parent process's permissions and environment. Their logs may contain credentials or sensitive data; never publish these without review.
+**Execute only trusted commands.** This is not a sandbox. There are no process-tree metrics, API authentication, PTY, timeout, cancellation protocol, daemon reconnect, or session resume. Children inherit the parent process's permissions and environment. Their logs may contain credentials or sensitive data; never publish these without review.
 
 A crash can leave a `started` event without a corresponding `finished` event. The runner does not guarantee that a process survives its parent or that these records can be used to resume work. Runs are not LLM session transcripts.
 

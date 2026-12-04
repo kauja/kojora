@@ -65,6 +65,8 @@ intended host. On macOS the launcher's existing virtual mappings can already
 exceed a ceiling of 8192 MiB. If the kernel rejects a requested ceiling,
 the Worker records a spawn failure.
 
+Agent runs share one log history budget under `runs/`. Checks share a separate budget under `checks/runs/`. Each history is limited to 1 GiB of file contents and 16,384 entries. If it cannot reserve room for a new run, the Worker records a failure before launching the provider or check command. Existing logs remain available.
+
 ## Centrally controlled local checks
 
 Operator CLI flags `--enable-checks`, `--post-edit-check rustfmt`,
