@@ -1052,23 +1052,48 @@ fn commit_finished_state(
     mut candidate: StudioState,
     run_id: u64,
 ) -> io::Result<()> {
-    let bytes = match encode_state(root, &candidate) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            let run = candidate.runs.iter_mut().find(|run| run.id == run_id);
-            if let Some(run) = run {
-                run.run_dir = None;
-                if run.error.is_some() {
-                    run.error = Some("Run error omitted because Studio metadata is full".into());
+    let mut omitted_log = None;
+    let written = (|| {
+        let bytes = match encode_state(root, &candidate) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                if let Some(run) = candidate.runs.iter_mut().find(|run| run.id == run_id) {
+                    omitted_log = run.run_dir.take();
+                    if run.error.is_some() {
+                        run.error =
+                            Some("Run error omitted because Studio metadata is full".into());
+                    }
                 }
+                encode_state(root, &candidate)?
             }
-            encode_state(root, &candidate)?
+            Err(error) => return Err(error),
+        };
+        write_state(root, &bytes)
+    })();
+    if let Err(error) = &written {
+        // The task has exited even if the durable state still says Running.
+        // Reflect the failure locally without triggering checks for an unsaved edit.
+        if let Some(run) = candidate.runs.iter_mut().find(|run| run.id == run_id) {
+            run.status = TaskStatus::Failed;
+            if omitted_log.is_some() {
+                run.run_dir = omitted_log;
+            }
+            let diagnostic = format!("could not save completed run ({error})");
+            run.error = Some(match run.error.take() {
+                Some(previous) => format!("{previous}. {diagnostic}"),
+                None => diagnostic,
+            });
+            if let Some(task) = candidate
+                .tasks
+                .iter_mut()
+                .find(|task| task.id == run.task_id)
+            {
+                task.status = TaskStatus::Failed;
+            }
         }
-        Err(error) => return Err(error),
-    };
-    write_state(root, &bytes)?;
+    }
     *shared = candidate;
-    Ok(())
+    written
 }
 
 fn encode_state(root: &Path, state: &StudioState) -> io::Result<Vec<u8>> {
@@ -1346,6 +1371,71 @@ mod tests {
             .as_deref()
             .is_some_and(|error| error.contains("metadata is full")));
         drop(studio);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn failed_completion_write_keeps_a_terminal_task_and_its_log_in_memory() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = temporary_root("completion-write-failure")?;
+        let studio_root = root.join("studio");
+        let started = Arc::new(AtomicBool::new(false));
+        let runner_started = Arc::clone(&started);
+        let release = Arc::new(AtomicBool::new(false));
+        let runner_release = Arc::clone(&release);
+        let fake = fake_runner();
+        let runner: Arc<AgentRunner> = Arc::new(move |bot, prompt, logs, mode, token| {
+            let result = fake(bot, prompt, logs, mode, token)?;
+            runner_started.store(true, Ordering::Release);
+            let start = Instant::now();
+            while !runner_release.load(Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_secs(4) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "fixture agent was never released",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(result)
+        });
+        let studio = Studio::open_with_runner(&studio_root, runner)?;
+        let bot = studio.add_bot("Fixture", root.join("project"), root.join("profile"))?;
+        let task = studio.submit(bot, "complete")?;
+        let start = Instant::now();
+        while !started.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.load(Ordering::Acquire));
+
+        let offline = root.join("studio-offline");
+        fs::rename(&studio_root, &offline)?;
+        release.store(true, Ordering::Release);
+        let start = Instant::now();
+        while studio.is_active() && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::rename(offline, &studio_root)?;
+
+        let current = studio.snapshot()?;
+        assert!(!studio.is_active());
+        assert_eq!(current.tasks[0].status, TaskStatus::Failed);
+        assert_eq!(current.runs[0].status, TaskStatus::Failed);
+        assert!(current.runs[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not save completed run")));
+        assert_eq!(studio.read_log_tail(task, false)?, "received: complete");
+        assert_eq!(
+            read_state(&studio_root)?.runs[0].status,
+            TaskStatus::Running
+        );
+
+        drop(studio);
+        let reopened = Studio::open_with_runner(&studio_root, fake_runner())?;
+        assert_eq!(reopened.snapshot()?.runs[0].status, TaskStatus::Interrupted);
+        drop(reopened);
         fs::remove_dir_all(root)
     }
 
