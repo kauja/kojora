@@ -73,6 +73,32 @@ impl StudioState {
             .ok_or_else(|| io::Error::other("studio ID space exhausted"))?;
         Ok(id)
     }
+
+    fn run_for_task(&self, task: &TaskRecord) -> Option<&RunRecord> {
+        self.runs
+            .iter()
+            .find(|run| run.id == task.run_id && run.task_id == task.id)
+    }
+
+    fn completed_edit_worktree(&self, task_id: u64) -> io::Result<&Path> {
+        let task = self
+            .tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task not found"))?;
+        if task.mode != AgentMode::EditWorktree || task.status == TaskStatus::Running {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "a completed edit task worktree is required",
+            ));
+        }
+        let run = self.run_for_task(task).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "run not found for this task")
+        })?;
+        run.worktree_dir.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no edit worktree for this task")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -644,31 +670,19 @@ impl Studio {
         Ok(task_id)
     }
 
+    fn completed_edit_worktree(&self, task_id: u64) -> io::Result<PathBuf> {
+        self.state
+            .lock()
+            .map_err(lock_error)?
+            .completed_edit_worktree(task_id)
+            .map(Path::to_path_buf)
+    }
+
     /// Inspect tracked changes and untracked filenames in a completed edit worktree.
     /// Output is bounded in memory; no diff/commit/push side effects.
     pub fn read_worktree_diff(&self, task_id: u64) -> io::Result<String> {
-        let worktree = {
-            let state = self.state.lock().map_err(lock_error)?;
-            let task = state
-                .tasks
-                .iter()
-                .find(|task| task.id == task_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task not found"))?;
-            let run = state
-                .runs
-                .iter()
-                .find(|run| run.id == task.run_id)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "run not found"))?;
-            run.worktree_dir.clone().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no edit worktree for this task")
-            })?
-        };
-        if !worktree.starts_with(self.root.join("worktrees")) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "invalid worktree path",
-            ));
-        }
+        let recorded = self.completed_edit_worktree(task_id)?;
+        let worktree = validate_task_worktree(&self.root.join("worktrees"), task_id, &recorded)?;
         let deadline = Instant::now() + WORKTREE_PREVIEW_TIMEOUT;
         let mut result = run_git_limited_with_limit(
             &worktree,
@@ -719,9 +733,7 @@ impl Studio {
                 .find(|task| task.id == task_id)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "task not found"))?;
             state
-                .runs
-                .iter()
-                .find(|run| run.id == task.run_id && run.task_id == task_id)
+                .run_for_task(task)
                 .and_then(|run| run.run_dir.as_ref())
                 .filter(|path| path.parent() == Some(&log_root) && path.file_name().is_some())
                 .cloned()
@@ -804,6 +816,25 @@ fn git_command(workspace: &Path) -> Command {
     command
 }
 
+fn task_worktree_path(worktrees: &Path, task_id: u64) -> PathBuf {
+    worktrees.join(format!("task-{task_id}"))
+}
+
+fn validate_task_worktree(worktrees: &Path, task_id: u64, workspace: &Path) -> io::Result<PathBuf> {
+    let expected = task_worktree_path(worktrees, task_id);
+    let actual = fs::canonicalize(workspace)?;
+    if !fs::symlink_metadata(worktrees)?.file_type().is_dir()
+        || !fs::symlink_metadata(&expected)?.file_type().is_dir()
+        || fs::canonicalize(&expected)? != actual
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worktree must belong to the recorded task",
+        ));
+    }
+    Ok(actual)
+}
+
 fn create_detached_worktree(
     root: &Path,
     workspace: &Path,
@@ -837,7 +868,7 @@ fn create_detached_worktree(
     }
     let directory = root.join("worktrees");
     ensure_private_directory(&directory)?;
-    let destination = directory.join(format!("task-{task_id}"));
+    let destination = task_worktree_path(&directory, task_id);
     if destination.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1767,6 +1798,71 @@ mod tests {
             .arg(worktree)
             .status();
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn preview_requires_the_tasks_recorded_run_and_worktree() -> io::Result<()> {
+        let root = temporary_root("preview-task-worktree")?;
+        let project = root.join("project");
+        fs::create_dir(&project)?;
+        fs::write(project.join("file.txt"), "initial\n")?;
+        commit_checkout_fixture(&project)?;
+        let studio_root = root.join("state");
+        ensure_private_directory(&studio_root)?;
+        let token = CancellationToken::default();
+        let expected = create_detached_worktree(&studio_root, &project, 1, &token)?;
+        let different = create_detached_worktree(&studio_root, &project, 9, &token)?;
+        fs::write(expected.join("file.txt"), "matching edit\n")?;
+        fs::write(different.join("file.txt"), "different edit\n")?;
+
+        let mut state = StudioState {
+            next_id: 4,
+            tasks: vec![TaskRecord {
+                id: 1,
+                bot_id: 5,
+                run_id: 2,
+                prompt: "Inspect the edit".into(),
+                mode: AgentMode::EditWorktree,
+                status: TaskStatus::Succeeded,
+                created_ms: 0,
+            }],
+            runs: vec![RunRecord {
+                id: 2,
+                task_id: 1,
+                session_id: 3,
+                status: TaskStatus::Succeeded,
+                started_ms: 0,
+                finished_ms: Some(1),
+                exit_code: Some(0),
+                run_dir: None,
+                worktree_dir: Some(expected.clone()),
+                post_edit_checks: None,
+                error: None,
+            }],
+            ..StudioState::default()
+        };
+        let preview = |state: &StudioState| -> io::Result<String> {
+            persist(&studio_root, state)?;
+            Studio::open_with_runner(&studio_root, fake_runner())?.read_worktree_diff(1)
+        };
+        let valid = preview(&state);
+        state.runs[0].worktree_dir = Some(different);
+        let wrong_worktree = preview(&state);
+        state.runs[0].worktree_dir = Some(expected);
+        state.runs[0].task_id = 9;
+        let wrong_run = preview(&state);
+        fs::remove_dir_all(root)?;
+
+        assert!(valid?.contains("+matching edit"));
+        assert_eq!(
+            wrong_worktree.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(
+            wrong_run.err().map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
     }
 
     #[cfg(unix)]
