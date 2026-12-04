@@ -17,14 +17,15 @@ The command inherits stdin and the invoking user's environment; stdout/stderr ar
 By default records live in `<working-directory>/.kojora/runs/<run-id>/`. A relative `--log-root` resolves relative to the invoking process, not `--cwd`.
 
 - `events.jsonl`: schema 1, append-only lifecycle events (`started`, `finished`, `spawn_failed`).
-- `stdout.log`: binary stdout.
-- `stderr.log`: binary stderr.
+- `stdout.log` and `stderr.log` contain the complete binary output of their stream up to 8 MiB each.
+
+When a stream exceeds 8 MiB, the runner replaces its log with the most recent 4 MiB plus the next chunk, then keeps appending. It continues draining both streams to completion and reports the total bytes read, including bytes removed from the logs. Reopen the log by path to see the replacement during a run. The finished event reports `stdout_truncated` and `stderr_truncated`. A value of `null` indicates that capturing that stream failed.
 
 On Unix the log root must be private (mode 0700). Per-run directories use mode 0700 and files mode 0600. Existing roots with broader permissions are rejected. `.kojora/` is gitignored.
 
 ## Security and limitations
 
-**Execute only trusted commands.** This is not a sandbox. There are no resource quotas, process-tree metrics, API authentication, PTY, timeout, cancellation protocol, daemon reconnect, or session resume. Children inherit the parent process's permissions and environment. Their logs may contain credentials or sensitive data; never publish these without review.
+**Execute only trusted commands.** This is not a sandbox. The output limit applies to each run. Run history can still grow until you remove old records. There are no process-tree metrics, API authentication, PTY, timeout, cancellation protocol, daemon reconnect, or session resume. Children inherit the parent process's permissions and environment. Their logs may contain credentials or sensitive data; never publish these without review.
 
 A crash can leave a `started` event without a corresponding `finished` event. The runner does not guarantee that a process survives its parent or that these records can be used to resume work. Runs are not LLM session transcripts.
 
