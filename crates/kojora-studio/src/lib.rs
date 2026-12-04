@@ -533,7 +533,7 @@ impl Studio {
 
         let (task_id, run_id, bot, cancellation) = prepared?;
         let root = self.root.clone();
-        let instance_lock = Arc::clone(&self._instance_lock);
+        let worker_instance_lock = Arc::clone(&self._instance_lock);
         let shared_state = Arc::clone(&self.state);
         let scheduler = Arc::clone(&self.scheduler);
         let last_error = Arc::clone(&self.last_error);
@@ -553,9 +553,9 @@ impl Studio {
                         }
                     }
                 }
-                let _guard = ActiveGuard { scheduler, task_id };
+                let reservation = ActiveGuard { scheduler, task_id };
                 // Release the worker's lock before the guard frees the reservation.
-                let _instance_lock = instance_lock;
+                let instance_lock = worker_instance_lock;
                 let task_log_root = root.join("runs").join(format!("task-{task_id}"));
                 let outcome =
                     if cancellation.is_cancelled() {
@@ -650,6 +650,9 @@ impl Studio {
                         *value = Some(format!("could not save completed run: {error}"));
                     }
                 }
+                // Keep the state locked until the finished task releases its slot.
+                drop(instance_lock);
+                drop(reservation);
             });
         if let Err(error) = spawn {
             self.scheduler.lock().map_err(lock_error)?.release(task_id);
@@ -1427,6 +1430,65 @@ mod tests {
             .is_some_and(|error| error.contains("metadata is full")));
         drop(studio);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn completed_task_is_visible_only_after_releasing_admission() -> io::Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::TryLockError;
+
+        let root = temporary_root("completion-admission")?;
+        let released = Arc::new(AtomicBool::new(false));
+        let runner_release = Arc::clone(&released);
+        let fake = fake_runner();
+        let runner: Arc<AgentRunner> = Arc::new(move |bot, prompt, logs, mode, token| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !runner_release.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "fixture held"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            fake(bot, prompt, logs, mode, token)
+        });
+        let studio = Studio::open_with_runner(&root, runner)?;
+        let bot = studio.add_bot("Fixture", root.join("project"), root.join("profile"))?;
+        let task = studio.submit(bot, "complete")?;
+
+        let scheduler = studio.scheduler.lock().map_err(lock_error)?;
+        released.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while read_state(&root)?.tasks[0].status == TaskStatus::Running && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let persisted = read_state(&root)?.tasks[0].status;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let visible_early = loop {
+            match studio.state.try_lock() {
+                Ok(state) if state.tasks[0].status == TaskStatus::Succeeded => break true,
+                Err(TryLockError::Poisoned(error)) => return Err(lock_error(error)),
+                _ if Instant::now() >= deadline => break false,
+                _ => thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        drop(scheduler);
+        let status = studio.snapshot()?.tasks[0].status;
+        let cancellation = studio.cancel_task(task);
+        drop(studio);
+        fs::remove_dir_all(root)?;
+
+        assert_eq!(persisted, TaskStatus::Succeeded);
+        assert!(
+            !visible_early,
+            "task completed while its reservation was held"
+        );
+        assert_eq!(status, TaskStatus::Succeeded);
+        assert_eq!(
+            cancellation.err().map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        Ok(())
     }
 
     #[test]
