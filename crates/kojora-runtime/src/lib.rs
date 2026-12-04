@@ -22,6 +22,7 @@ use std::os::unix::process::CommandExt;
 
 const MAX_OUTPUT_LOG_BYTES: u64 = 8 * 1024 * 1024;
 const RETAINED_OUTPUT_LOG_BYTES: u64 = MAX_OUTPUT_LOG_BYTES / 2;
+const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 /// A thread-safe, cloneable cancellation request. No PID is exposed to the UI.
 #[derive(Debug, Default, Clone)]
@@ -41,6 +42,16 @@ impl CancellationToken {
     pub fn reset(&self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+fn check_launch_cancellation(cancellation: Option<&CancellationToken>) -> io::Result<()> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "command cancelled before launch",
+        ));
+    }
+    Ok(())
 }
 
 /// Run a trusted command with no standard input or output. On Unix,
@@ -205,20 +216,10 @@ impl LocalExecutor<'_> {
         limits: ProcessLimits,
     ) -> io::Result<RunOutcome> {
         limits.validate()?;
-        let check_cancellation = || {
-            if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "command cancelled before launch",
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        check_cancellation()?;
+        check_launch_cancellation(cancellation)?;
         let history = self.log_history.unwrap_or(&spec.log_root);
         let (run_dir, mut events, _reservation) =
-            log_history::reserve_run(history, &spec.log_root)?;
+            log_history::reserve_run(history, &spec.log_root, cancellation)?;
         let stdout_log = OutputLog::create(run_dir.join("stdout.log"))?;
         let stderr_log = OutputLog::create(run_dir.join("stderr.log"))?;
         let timestamp = unix_ms()?;
@@ -265,7 +266,7 @@ impl LocalExecutor<'_> {
                     .name("kojora-stderr".into())
                     .spawn_scoped(scope, move || drain_when_ready(stderr_rx, stderr_log))?;
                 // Log admission and drain setup can take time after the initial check.
-                check_cancellation()?;
+                check_launch_cancellation(cancellation)?;
                 let child = command.spawn()?;
                 Ok((child, stdout_thread, stderr_thread))
             })();
@@ -452,7 +453,7 @@ fn wait_child(
                 return Ok((status, false));
             }
         }
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(CANCELLATION_POLL_INTERVAL);
     }
 }
 
