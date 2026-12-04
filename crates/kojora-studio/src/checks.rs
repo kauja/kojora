@@ -1126,7 +1126,11 @@ mod tests {
                 .as_nanos(),
             NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&root).unwrap();
+        let created = fs::create_dir(&root);
+        assert!(
+            created.is_ok(),
+            "create check fixture {root:?}: {created:?}"
+        );
         let worktree = root.join("worktrees").join("task-1");
         fs::create_dir_all(&worktree).unwrap();
         #[cfg(unix)]
