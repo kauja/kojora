@@ -13,7 +13,29 @@ const MAX_HISTORY_DEPTH: u8 = 8;
 const RUN_BYTES: u64 = 2 * (MAX_OUTPUT_LOG_BYTES + RETAINED_OUTPUT_LOG_BYTES) + 1024 * 1024;
 const RUN_ENTRIES: usize = 8;
 
-pub(super) fn reserve_run(history: &Path, log_root: &Path) -> io::Result<(PathBuf, File, File)> {
+pub(super) struct LogDirectoryLock(File);
+
+impl LogDirectoryLock {
+    fn acquire(path: &Path) -> io::Result<Self> {
+        let file = open_directory_lock(path, true)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LogDirectoryLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the file description open until exec.
+        if let Err(error) = self.0.unlock() {
+            eprintln!("could not release log directory lock ({error})");
+        }
+    }
+}
+
+pub(super) fn reserve_run(
+    history: &Path,
+    log_root: &Path,
+) -> io::Result<(PathBuf, File, LogDirectoryLock)> {
     let relative = log_root
         .strip_prefix(history)
         .map_err(|_| invalid_history_path())?;
@@ -25,8 +47,7 @@ pub(super) fn reserve_run(history: &Path, log_root: &Path) -> io::Result<(PathBu
     }
 
     ensure_private_log_root(history)?;
-    let admission = open_directory_lock(history, true)?;
-    admission.lock()?;
+    let _admission = LogDirectoryLock::acquire(history)?;
     let mut budget = HistoryBudget {
         bytes: MAX_HISTORY_BYTES - RUN_BYTES,
         entries: MAX_HISTORY_ENTRIES - RUN_ENTRIES,
@@ -36,9 +57,7 @@ pub(super) fn reserve_run(history: &Path, log_root: &Path) -> io::Result<(PathBu
     ensure_private_log_root(log_root)?;
     let run_dir = create_run_dir(log_root)?;
     let events = create_private_file(&run_dir.join("events.jsonl"))?;
-    let reservation = open_directory_lock(&run_dir, true)?;
-    reservation.lock()?;
-    admission.unlock()?;
+    let reservation = LogDirectoryLock::acquire(&run_dir)?;
     Ok((run_dir, events, reservation))
 }
 
@@ -107,7 +126,10 @@ fn run_is_active(path: &Path) -> io::Result<bool> {
         Err(error) => return Err(error),
     };
     match reservation.try_lock() {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            reservation.unlock()?;
+            Ok(false)
+        }
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error),
     }
@@ -206,8 +228,11 @@ mod tests {
                 .len(),
             2
         );
+        let inherited = active.2 .0.try_clone()?;
         drop(active);
-        assert!(reserve_run(&history, &history.join("task-3")).is_ok());
+        let retried = reserve_run(&history, &history.join("task-3"))?;
+        drop(retried);
+        drop(inherited);
         fs::remove_dir_all(history)
     }
 
