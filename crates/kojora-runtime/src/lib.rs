@@ -9,7 +9,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -241,86 +241,123 @@ impl LocalExecutor<'_> {
             command.env_clear();
             command.envs(variables.iter().cloned());
         }
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
+        thread::scope(|scope| {
+            let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
+            let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
+            // The channels are created inside the scope so an early return closes
+            // them before the scope joins any drain that was already started.
+            let spawned = (|| {
+                let stdout_thread = thread::Builder::new()
+                    .name("kojora-stdout".into())
+                    .spawn_scoped(scope, move || drain_when_ready(stdout_rx, stdout_log))?;
+                let stderr_thread = thread::Builder::new()
+                    .name("kojora-stderr".into())
+                    .spawn_scoped(scope, move || drain_when_ready(stderr_rx, stderr_log))?;
+                let child = command.spawn()?;
+                Ok((child, stdout_thread, stderr_thread))
+            })();
+            let (mut child, stdout_thread, stderr_thread) = match spawned {
+                Ok(result) => result,
+                Err(mut error) => {
+                    let recorded = writeln!(
+                        events,
+                        "{{\"schema_version\":1,\"event\":\"spawn_failed\",\"time_unix_ms\":{timestamp}}}"
+                    )
+                    .and_then(|()| events.sync_all());
+                    record_cleanup_error(&mut error, recorded, "could not record failed start");
+                    return Err(error);
+                }
+            };
+
+            let pid = child.id();
+            let attached = (|| -> io::Result<()> {
                 writeln!(
                     events,
-                    "{{\"schema_version\":1,\"event\":\"spawn_failed\",\"time_unix_ms\":{timestamp}}}"
+                    "{{\"schema_version\":1,\"event\":\"started\",\"pid\":{pid},\"time_unix_ms\":{timestamp}}}"
                 )?;
                 events.sync_all()?;
-                return Err(error);
-            }
-        };
+                let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take())
+                else {
+                    return Err(io::Error::other(
+                        "child process output pipes are unavailable",
+                    ));
+                };
+                let stdout_attached = stdout_tx.send(stdout).is_ok();
+                let stderr_attached = stderr_tx.send(stderr).is_ok();
+                if stdout_attached && stderr_attached {
+                    Ok(())
+                } else {
+                    Err(io::Error::other(
+                        "log drain thread stopped before receiving output",
+                    ))
+                }
+            })();
+            drop(stdout_tx);
+            drop(stderr_tx);
 
-        let pid = child.id();
-        if let Err(error) = (|| -> io::Result<()> {
+            let output_closed = || stdout_thread.is_finished() && stderr_thread.is_finished();
+            let (status, cancelled) = match attached
+                .and_then(|()| wait_child(&mut child, cancellation, output_closed))
+            {
+                Ok(result) => result,
+                Err(mut error) => {
+                    #[cfg(unix)]
+                    if cancellation.is_some() {
+                        record_cleanup_error(
+                            &mut error,
+                            signal_group(&child, Signal::KILL),
+                            "could not stop process group",
+                        );
+                    }
+                    record_cleanup_error(&mut error, child.kill(), "could not stop child process");
+                    record_cleanup_error(
+                        &mut error,
+                        child.wait().map(drop),
+                        "could not reap child process",
+                    );
+                    record_cleanup_error(
+                        &mut error,
+                        join_drain(stdout_thread).map(drop),
+                        "could not drain stdout",
+                    );
+                    record_cleanup_error(
+                        &mut error,
+                        join_drain(stderr_thread).map(drop),
+                        "could not drain stderr",
+                    );
+                    return Err(error);
+                }
+            };
+            let stdout_result = join_drain(stdout_thread);
+            let stderr_result = join_drain(stderr_thread);
+            let duration = started.elapsed();
+            let exit_code = status
+                .code()
+                .map_or_else(|| "null".to_owned(), |code| code.to_string());
+            let truncated = |bytes: &io::Result<u64>| match bytes {
+                Ok(bytes) if *bytes > MAX_OUTPUT_LOG_BYTES => "true",
+                Ok(_) => "false",
+                Err(_) => "null",
+            };
+            let stdout_truncated = truncated(&stdout_result);
+            let stderr_truncated = truncated(&stderr_result);
             writeln!(
                 events,
-                "{{\"schema_version\":1,\"event\":\"started\",\"pid\":{pid},\"time_unix_ms\":{timestamp}}}"
+                "{{\"schema_version\":1,\"event\":\"finished\",\"exit_code\":{exit_code},\"success\":{},\"cancelled\":{cancelled},\"duration_ms\":{},\"stdout_truncated\":{stdout_truncated},\"stderr_truncated\":{stderr_truncated}}}",
+                status.success() && !cancelled,
+                duration.as_millis()
             )?;
-            events.sync_all()
-        })() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
+            events.sync_all()?;
 
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(io::Error::other(
-                "child process output pipes are unavailable",
-            ));
-        };
-        let stdout_thread = thread::spawn(move || drain_to_log(stdout, stdout_log));
-        let stderr_thread = thread::spawn(move || drain_to_log(stderr, stderr_log));
-
-        let output_closed = || stdout_thread.is_finished() && stderr_thread.is_finished();
-        let (status, cancelled) = match wait_child(&mut child, cancellation, output_closed) {
-            Ok(result) => result,
-            Err(error) => {
-                // Never abandon a live child or an undrained pipe on wait errors.
-                #[cfg(unix)]
-                if cancellation.is_some() {
-                    let _ = signal_group(&child, Signal::KILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = join_drain(stdout_thread);
-                let _ = join_drain(stderr_thread);
-                return Err(error);
-            }
-        };
-        let stdout_result = join_drain(stdout_thread);
-        let stderr_result = join_drain(stderr_thread);
-        let duration = started.elapsed();
-        let exit_code = status
-            .code()
-            .map_or_else(|| "null".to_owned(), |code| code.to_string());
-        let truncated = |bytes: &io::Result<u64>| match bytes {
-            Ok(bytes) if *bytes > MAX_OUTPUT_LOG_BYTES => "true",
-            Ok(_) => "false",
-            Err(_) => "null",
-        };
-        let stdout_truncated = truncated(&stdout_result);
-        let stderr_truncated = truncated(&stderr_result);
-        writeln!(
-            events,
-            "{{\"schema_version\":1,\"event\":\"finished\",\"exit_code\":{exit_code},\"success\":{},\"cancelled\":{cancelled},\"duration_ms\":{},\"stdout_truncated\":{stdout_truncated},\"stderr_truncated\":{stderr_truncated}}}",
-            status.success() && !cancelled,
-            duration.as_millis()
-        )?;
-        events.sync_all()?;
-
-        Ok(RunOutcome {
-            run_dir,
-            exit_code: status.code(),
-            success: status.success() && !cancelled,
-            cancelled,
-            duration,
-            stdout_bytes: stdout_result?,
-            stderr_bytes: stderr_result?,
+            Ok(RunOutcome {
+                run_dir,
+                exit_code: status.code(),
+                success: status.success() && !cancelled,
+                cancelled,
+                duration,
+                stdout_bytes: stdout_result?,
+                stderr_bytes: stderr_result?,
+            })
         })
     }
 }
@@ -526,7 +563,20 @@ fn drain_to_log(mut pipe: impl Read, mut log: OutputLog) -> io::Result<u64> {
     }
 }
 
-fn join_drain(handle: thread::JoinHandle<io::Result<u64>>) -> io::Result<u64> {
+fn drain_when_ready(pipe: mpsc::Receiver<impl Read>, log: OutputLog) -> io::Result<u64> {
+    match pipe.recv() {
+        Ok(pipe) => drain_to_log(pipe, log),
+        Err(_) => Ok(0),
+    }
+}
+
+fn record_cleanup_error(error: &mut io::Error, cleanup: io::Result<()>, action: &str) {
+    if let Err(cleanup) = cleanup {
+        *error = io::Error::new(error.kind(), format!("{error}. {action} ({cleanup})"));
+    }
+}
+
+fn join_drain(handle: thread::ScopedJoinHandle<'_, io::Result<u64>>) -> io::Result<u64> {
     handle
         .join()
         .map_err(|_| io::Error::other("log drain thread panicked"))?

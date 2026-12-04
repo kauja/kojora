@@ -10,7 +10,6 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -926,43 +925,54 @@ fn execute_job(
     *guard = proposed;
     drop(guard);
 
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let timed_out_worker = Arc::clone(&timed_out);
     let token = &job.token;
-    let stopper = token.clone();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
     let timeout = Duration::from_secs(policy.timeout_secs);
-    let watcher = thread::spawn(move || {
-        if matches!(
-            done_rx.recv_timeout(timeout),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            timed_out_worker.store(true, Ordering::Release);
-            stopper.cancel();
-        }
-    });
     let log_root = root.join("runs").join(format!("check-{}", job.id));
-    // Make the Running transition durable before allowing replayable checks to execute.
-    let outcome = if was_recoverable {
-        File::open(root).and_then(|dir| dir.sync_all())
-    } else {
-        Ok(())
-    }
-    .and_then(|()| job.verify_workspace())
-    .and_then(|()| runner(&job.workspace, &log_root, kind, token, policy));
-    drop(done_tx);
-    let _ = watcher.join();
+    let outcome = thread::scope(|scope| {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watcher = thread::Builder::new()
+            .name("kojora-check-watchdog".into())
+            .spawn_scoped(scope, move || {
+                let timed_out = matches!(
+                    done_rx.recv_timeout(timeout),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                if timed_out {
+                    token.cancel();
+                }
+                timed_out
+            })
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("could not start check timeout watcher ({error})"),
+                )
+            })?;
+        // Make the Running transition durable before allowing replayable checks to execute.
+        let outcome = if was_recoverable {
+            File::open(root).and_then(|dir| dir.sync_all())
+        } else {
+            Ok(())
+        }
+        .and_then(|()| job.verify_workspace())
+        .and_then(|()| runner(&job.workspace, &log_root, kind, token, policy));
+        drop(done_tx);
+        let timed_out = watcher
+            .join()
+            .map_err(|_| io::Error::other("check timeout watcher panicked"))?;
+        outcome.map(|result| (result, timed_out))
+    });
 
     let (status, error, run_dir) = match outcome {
-        Ok(result) => {
-            let status = if timed_out.load(Ordering::Acquire) || result.cancelled {
+        Ok((result, timed_out)) => {
+            let status = if timed_out || result.cancelled {
                 CheckStatus::Cancelled
             } else if result.success {
                 CheckStatus::Succeeded
             } else {
                 CheckStatus::Failed
             };
-            let reason = if timed_out.load(Ordering::Acquire) {
+            let reason = if timed_out {
                 Some("check exceeded wall-clock timeout".to_owned())
             } else {
                 None
@@ -1110,7 +1120,8 @@ fn write_journal(root: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
     fn setup() -> io::Result<(PathBuf, CheckPolicy, PathBuf)> {
         static NEXT_FIXTURE_ID: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -1282,6 +1293,49 @@ mod tests {
         drop(checks);
         let reopened = CheckQueue::open(root.join("checks"), policy)?;
         assert_eq!(reopened.snapshot()?[0].status, CheckStatus::Succeeded);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn watchdog_timeout_is_recorded_even_if_the_runner_reports_success() -> io::Result<()> {
+        let (root, mut policy, worktree) = setup()?;
+        policy.timeout_secs = 1;
+        let runner: Arc<CheckRunner> = Arc::new(|_, log_root, _, token, _| {
+            let started = Instant::now();
+            while !token.is_cancelled() {
+                if started.elapsed() >= Duration::from_secs(4) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "check did not receive cancellation",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::create_dir_all(log_root)?;
+            Ok(RunOutcome {
+                run_dir: log_root.to_owned(),
+                success: true,
+                cancelled: false,
+                exit_code: Some(0),
+                duration: started.elapsed(),
+                stdout_bytes: 0,
+                stderr_bytes: 0,
+            })
+        });
+        let checks = CheckQueue::open_with_runner(root.join("checks"), policy, runner)?;
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+
+        let started = Instant::now();
+        while checks.pending_count() != 0 && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let records = checks.snapshot()?;
+        assert_eq!(records[0].status, CheckStatus::Cancelled);
+        assert_eq!(
+            records[0].error.as_deref(),
+            Some("check exceeded wall-clock timeout")
+        );
+        drop(checks);
         fs::remove_dir_all(root)
     }
 
