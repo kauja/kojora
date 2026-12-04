@@ -885,16 +885,14 @@ fn execute_job(
                 Ok(None) => thread::sleep(Duration::from_millis(100)),
                 Err(error) => {
                     if let Ok(mut state) = shared.lock() {
-                        let mut proposed = state.clone();
-                        proposed.queued_worktrees.remove(&job.id);
-                        if let Some(record) = proposed.records.iter_mut().find(|r| r.id == job.id) {
-                            record.status = CheckStatus::Failed;
-                            record.error = Some(format!("check admission failed: {error}"));
-                            record.finished_ms = Some(now_ms());
-                        }
-                        if persist_finished(root, &mut proposed, job.id).is_ok() {
-                            *state = proposed;
-                        }
+                        finish_check(
+                            root,
+                            &mut state,
+                            job.id,
+                            CheckStatus::Failed,
+                            Some(format!("check admission failed ({error})")),
+                            None,
+                        );
                     }
                     return;
                 }
@@ -919,7 +917,15 @@ fn execute_job(
     if let Some(record) = proposed.records.iter_mut().find(|r| r.id == job.id) {
         record.status = CheckStatus::Running;
     }
-    if persist(root, &proposed).is_err() {
+    if let Err(error) = persist(root, &proposed) {
+        finish_check(
+            root,
+            &mut guard,
+            job.id,
+            CheckStatus::Failed,
+            Some(format!("could not record running check ({error})")),
+            None,
+        );
         return;
     }
     *guard = proposed;
@@ -982,19 +988,41 @@ fn execute_job(
         Err(error) => (CheckStatus::Failed, Some(error.to_string()), None),
     };
     if let Ok(mut state) = shared.lock() {
-        let mut proposed = state.clone();
-        if let Some(record) = proposed.records.iter_mut().find(|r| r.id == job.id) {
-            record.status = status;
-            record.error = error;
-            record.finished_ms = Some(now_ms());
-            record.run_dir = run_dir;
-        }
-        if let Err(error) = persist_finished(root, &mut proposed, job.id) {
-            eprintln!("failed to persist completed check #{}: {error}", job.id);
-        } else {
-            *state = proposed;
+        finish_check(root, &mut state, job.id, status, error, run_dir);
+    }
+}
+
+fn finish_check(
+    root: &Path,
+    journal: &mut CheckJournal,
+    id: u64,
+    status: CheckStatus,
+    error: Option<String>,
+    run_dir: Option<PathBuf>,
+) {
+    let mut proposed = journal.clone();
+    proposed.queued_worktrees.remove(&id);
+    let Some(record) = proposed.records.iter_mut().find(|record| record.id == id) else {
+        return;
+    };
+    record.status = status;
+    record.error = error;
+    record.finished_ms = Some(now_ms());
+    record.run_dir = run_dir;
+    if let Err(error) = persist_finished(root, &mut proposed, id) {
+        // The execution has ended even if the durable journal could not be written.
+        // Keep this check out of pending counts and expose the write failure.
+        let diagnostic = format!("could not save completed check ({error})");
+        eprintln!("check #{id} {diagnostic}");
+        if let Some(record) = proposed.records.iter_mut().find(|record| record.id == id) {
+            record.status = CheckStatus::Failed;
+            record.error = Some(match record.error.take() {
+                Some(previous) => format!("{previous}. {diagnostic}"),
+                None => diagnostic,
+            });
         }
     }
+    *journal = proposed;
 }
 
 fn execute_builtin(
@@ -1335,6 +1363,131 @@ mod tests {
             records[0].error.as_deref(),
             Some("check exceeded wall-clock timeout")
         );
+        drop(checks);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn failed_running_write_finishes_the_check_without_running_a_command() -> io::Result<()> {
+        use crate::Studio;
+        let (root, policy, worktree) = setup()?;
+        let studio = Arc::new(Studio::open(&root)?);
+        let for_checks = Arc::clone(&studio);
+        let may_start = Arc::new(AtomicBool::new(false));
+        let start_gate = Arc::clone(&may_start);
+        let acquired = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&acquired);
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&launches);
+        let runner: Arc<CheckRunner> = Arc::new(move |_, _, _, _, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::other("fixture command should not run"))
+        });
+        let checks_root = root.join("checks");
+        let checks = CheckQueue::open_with_runner_and_admission(
+            &checks_root,
+            policy,
+            runner,
+            Some(Arc::new(move || {
+                if !start_gate.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let permit = for_checks.try_acquire_check_slot()?;
+                seen.store(permit.is_some(), Ordering::Release);
+                Ok(permit)
+            })),
+            None,
+        )?;
+        checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+
+        let offline = root.join("checks-offline");
+        fs::rename(&checks_root, &offline)?;
+        may_start.store(true, Ordering::Release);
+        let started = Instant::now();
+        let finished = loop {
+            if acquired.load(Ordering::Acquire) && studio.try_acquire_check_slot()?.is_some() {
+                break true;
+            }
+            if started.elapsed() >= Duration::from_secs(5) {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        fs::rename(offline, checks_root)?;
+        assert!(finished, "the check did not release its execution slot");
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+        let records = checks.snapshot()?;
+        assert_eq!(records[0].status, CheckStatus::Failed);
+        assert!(records[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not record running check")));
+        assert_eq!(checks.pending_count(), 0);
+        drop(checks);
+        drop(studio);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn failed_completion_write_releases_the_queue_and_preserves_the_run_log() -> io::Result<()> {
+        let (root, policy, worktree) = setup()?;
+        let has_started = Arc::new(AtomicBool::new(false));
+        let started_flag = Arc::clone(&has_started);
+        let may_finish = Arc::new(AtomicBool::new(false));
+        let finish_gate = Arc::clone(&may_finish);
+        let runner: Arc<CheckRunner> = Arc::new(move |_, log_root, _, _, _| {
+            fs::create_dir_all(log_root)?;
+            fs::write(log_root.join("stdout.log"), "check output")?;
+            started_flag.store(true, Ordering::Release);
+            let start = Instant::now();
+            while !finish_gate.load(Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_secs(4) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "fixture check was never released",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(RunOutcome {
+                run_dir: log_root.to_owned(),
+                success: true,
+                cancelled: false,
+                exit_code: Some(0),
+                duration: start.elapsed(),
+                stdout_bytes: 12,
+                stderr_bytes: 0,
+            })
+        });
+        let checks_root = root.join("checks");
+        let checks = CheckQueue::open_with_runner(&checks_root, policy, runner)?;
+        let id = checks.enqueue(1, HookPhase::Manual, CheckKind::RustFmt, &worktree)?;
+        let start = Instant::now();
+        while !has_started.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(has_started.load(Ordering::Acquire));
+        assert_eq!(checks.snapshot()?[0].status, CheckStatus::Running);
+
+        let offline = root.join("checks-offline");
+        fs::rename(&checks_root, &offline)?;
+        may_finish.store(true, Ordering::Release);
+        let start = Instant::now();
+        while checks.pending_count() != 0 && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        fs::rename(offline, &checks_root)?;
+        let records = checks.snapshot()?;
+        assert_eq!(records[0].status, CheckStatus::Failed);
+        assert!(records[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("could not save completed check")));
+        assert_eq!(checks.pending_count(), 0);
+        assert_eq!(checks.read_log_tail(id, false)?, "check output");
+        let prior: CheckJournal =
+            serde_json::from_slice(&fs::read(checks_root.join("checks.json"))?)?;
+        assert_eq!(prior.records[0].status, CheckStatus::Running);
         drop(checks);
         fs::remove_dir_all(root)
     }
