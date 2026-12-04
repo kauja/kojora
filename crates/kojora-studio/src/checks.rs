@@ -7,15 +7,15 @@ use kojora_runtime::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 const MAX_RECORDS: usize = 256;
@@ -1127,22 +1127,7 @@ fn persist(root: &Path, journal: &CheckJournal) -> io::Result<()> {
 }
 
 fn write_journal(root: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = root.join(format!("checks-{}-{}.tmp", std::process::id(), now_ms()));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let result = (|| -> io::Result<()> {
-        let mut file = opts.open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp, root.join("checks.json"))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    crate::metadata_file::replace(root, "checks.json", bytes)
 }
 
 #[cfg(test)]
