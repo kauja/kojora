@@ -74,4 +74,4 @@ conservative: the memory reservation estimates still do not enforce RSS.
 Linux cgroups v2 and process-tree RSS/CPU tracking remain future work. Run only against projects you trust.
 
 The GUI's Run inspector lets you queue Rustfmt, Clippy and tests and
-inspect each check's bounded stdout/stderr tail.
+inspect each check's bounded stdout/stderr tail while it runs and after it finishes.
