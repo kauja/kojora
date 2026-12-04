@@ -8,7 +8,24 @@ use std::time::{Duration, Instant};
 pub(super) struct StudioOverview {
     pub status: WorkerStatus,
     pub state: StudioState,
-    pub checks: Option<Vec<CheckRecord>>,
+    pub checks: Option<io::Result<Vec<CheckRecord>>>,
+}
+
+impl StudioOverview {
+    pub fn from_snapshot(
+        status: WorkerStatus,
+        state: StudioState,
+        read_checks: Option<impl FnOnce() -> io::Result<Vec<CheckRecord>>>,
+    ) -> Self {
+        let checks = read_checks
+            .filter(|_| state.runs.iter().any(|run| run.worktree_dir.is_some()))
+            .map(|read| read());
+        Self {
+            status,
+            state,
+            checks,
+        }
+    }
 }
 
 type RefreshResult = Result<Arc<StudioOverview>, String>;

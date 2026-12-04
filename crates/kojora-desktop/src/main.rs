@@ -630,22 +630,28 @@ impl DesktopApp {
                         }
                     });
                 }
-                if let Some(checks) = checks {
-                    for check in checks.iter().rev().filter(|r| r.task_id == task_id).take(5) {
-                        ui.selectable_value(
-                            &mut self.inspector_output,
-                            InspectorOutput::Check(check.id),
-                            format!("#{} {:?}: {:?}", check.id, check.kind, check.status),
-                        );
-                    }
-                    if let InspectorOutput::Check(check_id) = self.inspector_output {
-                        if !checks
-                            .iter()
-                            .any(|r| r.id == check_id && r.task_id == task_id)
-                        {
-                            self.inspector_output = InspectorOutput::Agent;
+                match checks {
+                    Some(Ok(checks)) => {
+                        for check in checks.iter().rev().filter(|r| r.task_id == task_id).take(5) {
+                            ui.selectable_value(
+                                &mut self.inspector_output,
+                                InspectorOutput::Check(check.id),
+                                format!("#{} {:?}: {:?}", check.id, check.kind, check.status),
+                            );
+                        }
+                        if let InspectorOutput::Check(check_id) = self.inspector_output {
+                            if !checks
+                                .iter()
+                                .any(|r| r.id == check_id && r.task_id == task_id)
+                            {
+                                self.inspector_output = InspectorOutput::Agent;
+                            }
                         }
                     }
+                    Some(Err(error)) => {
+                        ui.colored_label(COLOR_ERROR, format!("Cannot load checks: {error}"));
+                    }
+                    None => {}
                 }
             }
             if let Some(dir) = &run.run_dir {
@@ -912,18 +918,9 @@ impl eframe::App for DesktopApp {
         let overview = self.overview.poll(ctx, Instant::now(), move || {
             let status = studio.status()?;
             let state = studio.snapshot()?;
-            let checks = if matches!(studio.as_ref(), StudioConnection::Worker(_))
-                && state.runs.iter().any(|run| run.worktree_dir.is_some())
-            {
-                studio.checks().ok()
-            } else {
-                None
-            };
-            Ok(StudioOverview {
-                status,
-                state,
-                checks,
-            })
+            let read_checks = matches!(studio.as_ref(), StudioConnection::Worker(_))
+                .then_some(|| studio.checks());
+            Ok(StudioOverview::from_snapshot(status, state, read_checks))
         });
         let view = match overview {
             Some(Ok(view)) => view,
@@ -1153,6 +1150,89 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn inspector_shows_check_fetch_failure_without_losing_the_selected_task() {
+        let mut app = DesktopApp::new(LaunchTarget::Worker(PathBuf::new()));
+        app.select_task(Some(1));
+        let status = WorkerStatus {
+            protocol: 3,
+            pid: std::process::id(),
+            data_dir: PathBuf::new(),
+            active_task: None,
+            cancellation_requested: false,
+            active_tasks: Vec::new(),
+            address_space_mib: None,
+            cpu_seconds: None,
+            concurrency: 1,
+            active_count: 0,
+            reserved_memory_mib: 0,
+            checks_pending: 0,
+            checks_enabled: true,
+            last_error: None,
+        };
+        let state = StudioState {
+            tasks: vec![TaskRecord {
+                id: 1,
+                bot_id: 2,
+                run_id: 3,
+                prompt: "Review this worktree".into(),
+                mode: AgentMode::EditWorktree,
+                status: TaskStatus::Succeeded,
+                created_ms: 0,
+            }],
+            runs: vec![kojora_studio::RunRecord {
+                id: 3,
+                task_id: 1,
+                session_id: 4,
+                status: TaskStatus::Succeeded,
+                started_ms: 0,
+                finished_ms: Some(1),
+                exit_code: Some(0),
+                run_dir: None,
+                worktree_dir: Some(PathBuf::from("/worktree")),
+                post_edit_checks: None,
+                error: None,
+            }],
+            ..StudioState::default()
+        };
+        let view = StudioOverview::from_snapshot(
+            status,
+            state,
+            Some(|| {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "check history unavailable",
+                ))
+            }),
+        );
+        assert!(matches!(
+            &view.checks,
+            Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let context = egui::Context::default();
+        let mut render = |view: &StudioOverview| {
+            context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.inspector(ui, view));
+            })
+        };
+        let contains_text = |frame: &egui::FullOutput, expected: &str| {
+            frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+            })
+        };
+        let message = "Cannot load checks: check history unavailable";
+        let failed = render(&view);
+        assert!(contains_text(&failed, "Task #1"));
+        assert!(contains_text(&failed, message));
+
+        let recovered = StudioOverview::from_snapshot(view.status, view.state, Some(|| Ok(vec![])));
+        assert!(matches!(&recovered.checks, Some(Ok(checks)) if checks.is_empty()));
+        let recovered = render(&recovered);
+        assert!(contains_text(&recovered, "Task #1"));
+        assert!(!contains_text(&recovered, message));
+        assert_eq!(app.selected_task, Some(1));
+    }
 
     #[test]
     fn desktop_can_connect_after_starting_before_the_worker() -> io::Result<()> {
