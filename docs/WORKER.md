@@ -36,7 +36,9 @@ a running task to stop that specific run.
   versions match.
 - Protocol v3 includes the Bot provider. It uses length-prefixed JSON frames
   with a 256-KiB request cap to fit JSON-escaped 32-KiB task prompts, and
-  bounded replies.
+  bounded replies. Each frame transfer shares a three-second deadline across
+  its header and body. Clients allow the worktree preview time in addition
+  to the transfer deadline while waiting for a diff reply.
 - RPC operations: status, snapshot, Bot creation, Task submission, Task
   cancellation, bounded stdout/stderr logs, bounded worktree diff,
   named local-check enqueue/status/log queries, shutdown.
