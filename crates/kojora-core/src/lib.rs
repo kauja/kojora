@@ -66,12 +66,6 @@ impl Scheduler for PriorityScheduler {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
 

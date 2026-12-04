@@ -507,137 +507,131 @@ fn create_private_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(all(test, unix))]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    fn test_root(name: &str) -> PathBuf {
+    fn test_root(name: &str) -> io::Result<PathBuf> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .map_err(io::Error::other)?
             .as_nanos();
-        std::env::temp_dir().join(format!("kojora-test-{name}-{now}-{}", std::process::id()))
+        Ok(std::env::temp_dir().join(format!("kojora-test-{name}-{now}-{}", std::process::id())))
     }
 
-    fn request(root: &Path, script: &str) -> RunSpec {
-        RunSpec {
+    fn request(root: &Path, script: &str) -> io::Result<RunSpec> {
+        Ok(RunSpec {
             program: OsString::from("sh"),
             args: vec![OsString::from("-c"), OsString::from(script)],
-            cwd: std::env::current_dir().expect("cwd"),
+            cwd: std::env::current_dir()?,
             log_root: root.to_owned(),
-        }
+        })
     }
 
     #[test]
-    fn captures_output_and_exit_status() {
-        let root = test_root("output");
-        let outcome = LocalExecutor
-            .run(&request(
-                &root,
-                "printf 'hello'; printf 'error' >&2; exit 7",
-            ))
-            .expect("execution");
+    fn captures_output_and_exit_status() -> io::Result<()> {
+        let root = test_root("output")?;
+        let outcome = LocalExecutor.run(&request(
+            &root,
+            "printf 'hello'; printf 'error' >&2; exit 7",
+        )?)?;
         assert_eq!(outcome.exit_code, Some(7));
         assert!(!outcome.success);
         assert_eq!(outcome.stdout_bytes, 5);
         assert_eq!(outcome.stderr_bytes, 5);
-        assert_eq!(
-            fs::read(outcome.run_dir.join("stdout.log")).unwrap(),
-            b"hello"
-        );
-        assert_eq!(
-            fs::read(outcome.run_dir.join("stderr.log")).unwrap(),
-            b"error"
-        );
-        let events = fs::read_to_string(outcome.run_dir.join("events.jsonl")).unwrap();
+        assert_eq!(fs::read(outcome.run_dir.join("stdout.log"))?, b"hello");
+        assert_eq!(fs::read(outcome.run_dir.join("stderr.log"))?, b"error");
+        let events = fs::read_to_string(outcome.run_dir.join("events.jsonl"))?;
         assert!(events.contains("\"event\":\"started\""));
         assert!(events.contains("\"event\":\"finished\""));
         assert!(events.contains("\"exit_code\":7"));
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn forwards_arguments_as_literals() {
-        let root = test_root("literal");
-        let mut spec = request(&root, "printf '%s' \"$1\"");
+    fn forwards_arguments_as_literals() -> io::Result<()> {
+        let root = test_root("literal")?;
+        let mut spec = request(&root, "printf '%s' \"$1\"")?;
         spec.args.push(OsString::from("ignored-zero"));
         spec.args
             .push(OsStr::new("one; echo INJECTED").to_os_string());
-        let outcome = LocalExecutor.run(&spec).expect("execution");
+        let outcome = LocalExecutor.run(&spec)?;
         assert!(outcome.success);
         assert_eq!(
-            fs::read(outcome.run_dir.join("stdout.log")).unwrap(),
+            fs::read(outcome.run_dir.join("stdout.log"))?,
             b"one; echo INJECTED"
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn rejects_public_log_root() {
-        let root = test_root("mode");
-        fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let error = LocalExecutor.run(&request(&root, "true")).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        fs::remove_dir_all(root).unwrap();
+    fn rejects_public_log_root() -> io::Result<()> {
+        let root = test_root("mode")?;
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        let result = LocalExecutor.run(&request(&root, "true")?);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn isolated_runner_does_not_inherit_environment() {
-        let root = test_root("isolated");
+    fn isolated_runner_does_not_inherit_environment() -> io::Result<()> {
+        let root = test_root("isolated")?;
         let mut spec = request(
             &root,
             "printf '%s' \"${HOME:-missing}:${KOJORA_TEST_VALUE:-missing}\"",
-        );
+        )?;
         spec.program = OsString::from("/bin/sh");
-        let outcome = LocalExecutor
-            .run_isolated(
-                &spec,
-                &[(
-                    OsString::from("KOJORA_TEST_VALUE"),
-                    OsString::from("present"),
-                )],
-            )
-            .expect("isolated execution");
+        let outcome = LocalExecutor.run_isolated(
+            &spec,
+            &[(
+                OsString::from("KOJORA_TEST_VALUE"),
+                OsString::from("present"),
+            )],
+        )?;
         assert!(outcome.success);
         assert_eq!(
-            fs::read(outcome.run_dir.join("stdout.log")).unwrap(),
+            fs::read(outcome.run_dir.join("stdout.log"))?,
             b"missing:present"
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn cancellation_terminates_process_group_and_journals_outcome() {
-        let root = test_root("cancellation");
+    fn cancellation_terminates_process_group_and_journals_outcome() -> io::Result<()> {
+        let root = test_root("cancellation")?;
         let token = CancellationToken::default();
-        let request = request(&root, "trap '' TERM; sleep 15 & wait");
+        let request = request(&root, "trap '' TERM; sleep 15 & wait")?;
         let copy = token.clone();
         let start = Instant::now();
         let worker =
             thread::spawn(move || LocalExecutor.run_isolated_cancellable(&request, &[], &copy));
         thread::sleep(Duration::from_millis(250));
         token.cancel();
-        let outcome = worker.join().unwrap().expect("cancellation result");
+        let outcome = worker
+            .join()
+            .map_err(|_| io::Error::other("cancellation worker panicked"))??;
         assert!(outcome.cancelled);
         assert!(!outcome.success);
         assert!(start.elapsed() < Duration::from_secs(5));
-        let events = fs::read_to_string(outcome.run_dir.join("events.jsonl")).unwrap();
+        let events = fs::read_to_string(outcome.run_dir.join("events.jsonl"))?;
         assert!(events.contains("\"cancelled\":true"));
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn cancellation_stops_descendants_after_the_leader_exits() {
-        let root = test_root("cancel-after-leader-exit");
+    fn cancellation_stops_descendants_after_the_leader_exits() -> io::Result<()> {
+        let root = test_root("cancel-after-leader-exit")?;
         let ready = root.join("ready");
-        let mut request = request(&root, "/bin/sleep 5 & : > \"$1\"; exit 0");
+        let mut request = request(&root, "/bin/sleep 5 & : > \"$1\"; exit 0")?;
         request
             .args
             .extend([OsString::from("test"), ready.clone().into_os_string()]);
@@ -652,24 +646,27 @@ mod tests {
         assert!(ready.exists());
         thread::sleep(Duration::from_millis(250));
         token.cancel();
-        let outcome = worker.join().unwrap().expect("cancellation result");
-        fs::remove_dir_all(root).unwrap();
+        let outcome = worker
+            .join()
+            .map_err(|_| io::Error::other("cancellation worker panicked"))??;
+        fs::remove_dir_all(root)?;
         assert_eq!(outcome.exit_code, Some(0));
         assert!(outcome.cancelled);
         assert!(!outcome.success);
+        Ok(())
     }
 
     #[test]
-    fn finished_process_is_not_marked_cancelled() {
-        let root = test_root("not-cancelled");
+    fn finished_process_is_not_marked_cancelled() -> io::Result<()> {
+        let root = test_root("not-cancelled")?;
         let token = CancellationToken::default();
-        let outcome = LocalExecutor
-            .run_isolated_cancellable(&request(&root, "printf ok"), &[], &token)
-            .unwrap();
+        let outcome =
+            LocalExecutor.run_isolated_cancellable(&request(&root, "printf ok")?, &[], &token)?;
         assert!(outcome.success);
         assert!(!outcome.cancelled);
-        assert_eq!(fs::read(outcome.run_dir.join("stdout.log")).unwrap(), b"ok");
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::read(outcome.run_dir.join("stdout.log"))?, b"ok");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
@@ -701,8 +698,8 @@ mod tests {
     }
 
     #[test]
-    fn limited_executor_still_captures_output() {
-        let root = test_root("limit");
+    fn limited_executor_still_captures_output() -> io::Result<()> {
+        let root = test_root("limit")?;
         let token = CancellationToken::default();
         let script = if cfg!(target_os = "linux") {
             r#"test "$(ulimit -Sv)" = 262144 && test "$(ulimit -Hv)" = 262144 &&
@@ -710,39 +707,42 @@ mod tests {
         } else {
             r#"test "$(ulimit -St)" = 10 && test "$(ulimit -Ht)" = 10 && printf bounded"#
         };
-        let outcome = LocalExecutor
-            .run_isolated_limited(
-                &request(&root, script),
-                &[],
-                &token,
-                ProcessLimits {
-                    address_space_mib: cfg!(target_os = "linux").then_some(256),
-                    cpu_seconds: Some(10),
-                },
-            )
-            .unwrap();
+        let outcome = LocalExecutor.run_isolated_limited(
+            &request(&root, script)?,
+            &[],
+            &token,
+            ProcessLimits {
+                address_space_mib: cfg!(target_os = "linux").then_some(256),
+                cpu_seconds: Some(10),
+            },
+        )?;
         assert!(outcome.success);
-        assert_eq!(
-            fs::read(outcome.run_dir.join("stdout.log")).unwrap(),
-            b"bounded"
-        );
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(fs::read(outcome.run_dir.join("stdout.log"))?, b"bounded");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
-    fn missing_command_is_recorded() {
-        let root = test_root("missing");
+    fn missing_command_is_recorded() -> io::Result<()> {
+        let root = test_root("missing")?;
         let spec = RunSpec {
             program: OsString::from("kojora-nonexistent-program-xyz"),
             args: vec![],
-            cwd: std::env::current_dir().unwrap(),
+            cwd: std::env::current_dir()?,
             log_root: root.clone(),
         };
-        let error = LocalExecutor.run(&spec).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        let run_dir = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
-        let events = fs::read_to_string(run_dir.join("events.jsonl")).unwrap();
+        let result = LocalExecutor.run(&spec);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        let run_dir = fs::read_dir(&root)?
+            .next()
+            .ok_or_else(|| io::Error::other("failed run directory is missing"))??
+            .path();
+        let events = fs::read_to_string(run_dir.join("events.jsonl"))?;
         assert!(events.contains("\"event\":\"spawn_failed\""));
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

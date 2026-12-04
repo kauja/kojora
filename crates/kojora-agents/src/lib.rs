@@ -444,28 +444,21 @@ impl Drop for ProfileLease {
 }
 
 #[cfg(all(test, unix))]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn test_profile(name: &str) -> PathBuf {
+    fn test_profile(name: &str) -> io::Result<PathBuf> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .map_err(io::Error::other)?
             .as_nanos();
         let root =
             env::temp_dir().join(format!("kojora-agent-{name}-{now}-{}", std::process::id()));
-        fs::create_dir(&root).expect("create private profile directory");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
-            .expect("set private profile permissions");
-        root
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        Ok(root)
     }
 
     type RecordedCall = (RunSpec, Vec<(OsString, OsString)>);
@@ -481,7 +474,11 @@ mod tests {
             spec: &RunSpec,
             environment: &[(OsString, OsString)],
         ) -> io::Result<RunOutcome> {
-            *self.seen.lock().expect("mutex") = Some((spec.clone(), environment.to_vec()));
+            *self
+                .seen
+                .lock()
+                .map_err(|_| io::Error::other("recording executor lock poisoned"))? =
+                Some((spec.clone(), environment.to_vec()));
             Ok(RunOutcome {
                 run_dir: spec.log_root.join("fake"),
                 exit_code: Some(7),
@@ -554,9 +551,9 @@ mod tests {
     }
 
     #[test]
-    fn does_not_inherit_secrets_and_keeps_nonzero_result() {
-        let profile = test_profile("env");
-        let workspace = env::current_dir().unwrap();
+    fn does_not_inherit_secrets_and_keeps_nonzero_result() -> io::Result<()> {
+        let profile = test_profile("env")?;
+        let workspace = env::current_dir()?;
         let executor = RecordingExecutor::default();
         let outcome = run_agent(
             &CodexExecAdapter,
@@ -567,15 +564,19 @@ mod tests {
                 profile_dir: &profile,
                 log_root: &workspace.join(".kojora").join("runs"),
             },
-        )
-        .unwrap();
+        )?;
         assert!(!outcome.success);
         assert_eq!(outcome.exit_code, Some(7));
-        let call = executor.seen.lock().unwrap();
-        let (spec, variables) = call.as_ref().expect("one invocation");
+        let call = executor
+            .seen
+            .lock()
+            .map_err(|_| io::Error::other("recording executor lock poisoned"))?;
+        let (spec, variables) = call
+            .as_ref()
+            .ok_or_else(|| io::Error::other("agent did not invoke the executor"))?;
         assert_eq!(spec.program, OsString::from("codex"));
         assert_eq!(spec.cwd, workspace);
-        let canonical_profile = fs::canonicalize(&profile).unwrap();
+        let canonical_profile = fs::canonicalize(&profile)?;
         assert!(variables
             .iter()
             .any(|(name, value)| name == "CODEX_HOME" && value == canonical_profile.as_os_str()));
@@ -584,13 +585,14 @@ mod tests {
             || name == "ANTHROPIC_API_KEY"));
         assert!(!profile.join(".kojora-agent.lock").exists());
         drop(call);
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 
     #[test]
-    fn cancellation_fails_closed_with_an_executor_that_cannot_stop() {
-        let profile = test_profile("cancellable");
-        let workspace = env::current_dir().unwrap();
+    fn cancellation_fails_closed_with_an_executor_that_cannot_stop() -> io::Result<()> {
+        let profile = test_profile("cancellable")?;
+        let workspace = env::current_dir()?;
         let executor = RecordingExecutor::default();
         let token = CancellationToken::default();
         let result = run_agent_cancellable(
@@ -604,17 +606,21 @@ mod tests {
             },
             &token,
         );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
         assert!(!profile.join(".kojora-agent.lock").exists());
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 
     #[test]
-    fn resource_limits_fail_closed_for_unsupported_executor() {
-        let profile = test_profile("limited");
-        let workspace = env::current_dir().unwrap();
+    fn resource_limits_fail_closed_for_unsupported_executor() -> io::Result<()> {
+        let profile = test_profile("limited")?;
+        let workspace = env::current_dir()?;
         let token = CancellationToken::default();
-        let error = run_agent_cancellable_limited(
+        let result = run_agent_cancellable_limited(
             &CodexExecAdapter,
             &RecordingExecutor::default(),
             &AgentRequest {
@@ -628,67 +634,79 @@ mod tests {
                 address_space_mib: Some(2048),
                 cpu_seconds: Some(100),
             },
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        );
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::Unsupported)
+        );
         assert!(!profile.join(".kojora-agent.lock").exists());
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 
     #[test]
-    fn prevents_parallel_same_profile_use() {
-        let profile = test_profile("lease");
-        let first = ProfileLease::acquire(&profile).expect("first");
+    fn prevents_parallel_same_profile_use() -> io::Result<()> {
+        let profile = test_profile("lease")?;
+        let first = ProfileLease::acquire(&profile)?;
         assert_eq!(
-            ProfileLease::acquire(&profile).err().unwrap().kind(),
-            io::ErrorKind::AlreadyExists
+            ProfileLease::acquire(&profile)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
         );
         drop(first);
         assert!(ProfileLease::acquire(&profile).is_ok());
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 
     #[test]
-    fn finishing_an_old_lease_does_not_remove_a_replacement() {
-        let profile = test_profile("replacement-lease");
+    fn finishing_an_old_lease_does_not_remove_a_replacement() -> io::Result<()> {
+        let profile = test_profile("replacement-lease")?;
         let path = profile.join(".kojora-agent.lock");
-        let first = ProfileLease::acquire(&profile).unwrap();
-        fs::rename(&path, profile.join("old.lock")).unwrap();
-        let replacement = ProfileLease::acquire(&profile).unwrap();
+        let first = ProfileLease::acquire(&profile)?;
+        fs::rename(&path, profile.join("old.lock"))?;
+        let replacement = ProfileLease::acquire(&profile)?;
         drop(first);
 
         let third_error = ProfileLease::acquire(&profile)
             .err()
             .map(|error| error.kind());
         drop(replacement);
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(profile)?;
         assert_eq!(third_error, Some(io::ErrorKind::AlreadyExists));
+        Ok(())
     }
 
     #[test]
-    fn refuses_public_or_symlinked_profile() {
-        let profile = test_profile("permissions");
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o755)).unwrap();
+    fn refuses_public_or_symlinked_profile() -> io::Result<()> {
+        let profile = test_profile("permissions")?;
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o755))?;
         assert_eq!(
-            verify_private_profile(&profile).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            verify_private_profile(&profile)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::PermissionDenied)
         );
-        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o700))?;
         let alias = profile.with_extension("alias");
-        std::os::unix::fs::symlink(&profile, &alias).unwrap();
+        std::os::unix::fs::symlink(&profile, &alias)?;
         assert_eq!(
-            verify_private_profile(&alias).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
+            verify_private_profile(&alias)
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
         );
-        fs::remove_file(alias).unwrap();
-        fs::remove_dir_all(profile).unwrap();
+        fs::remove_file(alias)?;
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 
     #[test]
-    fn refuses_overlapping_paths() {
-        let profile = test_profile("overlap");
+    fn refuses_overlapping_paths() -> io::Result<()> {
+        let profile = test_profile("overlap")?;
         let executor = RecordingExecutor::default();
-        let error = run_agent(
+        let result = run_agent(
             &CodexExecAdapter,
             &executor,
             &AgentRequest {
@@ -697,9 +715,12 @@ mod tests {
                 profile_dir: &profile,
                 log_root: &profile.join("runs"),
             },
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        fs::remove_dir_all(profile).unwrap();
+        );
+        assert_eq!(
+            result.err().map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        fs::remove_dir_all(profile)?;
+        Ok(())
     }
 }

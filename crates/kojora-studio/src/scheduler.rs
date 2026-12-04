@@ -167,67 +167,67 @@ impl Scheduler {
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test fixtures and assertions can fail immediately"
-)]
 mod tests {
     use super::*;
     #[test]
-    fn admits_two_distinct_profiles_then_releases_reservation() {
+    fn admits_two_distinct_profiles_then_releases_reservation() -> io::Result<()> {
         let mut s = Scheduler::new(AdmissionPolicy {
             max_parallel: 3,
             memory_mib_per_task: 512,
             total_memory_mib: 1024,
-        })
-        .unwrap();
-        let a = s.admit(1, "/profiles/a".into()).unwrap();
-        let b = s.admit(2, "/profiles/b".into()).unwrap();
+        })?;
+        let a = s.admit(1, "/profiles/a".into())?;
+        let b = s.admit(2, "/profiles/b".into())?;
         assert_eq!(s.active_count(), 2);
         assert_eq!(s.reserved_mib(), 1024);
         assert_eq!(
-            s.admit(3, "/profiles/c".into()).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            s.admit(3, "/profiles/c".into())
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
         );
         a.cancel();
-        assert!(s.token(1).unwrap().is_cancelled());
+        assert!(s.token(1).is_some_and(|token| token.is_cancelled()));
         assert!(!b.is_cancelled());
         s.release(1);
         assert_eq!(s.reserved_mib(), 512);
-        s.admit(3, "/profiles/c".into()).unwrap();
+        s.admit(3, "/profiles/c".into())?;
+        Ok(())
     }
 
     #[test]
-    fn local_check_and_agents_are_mutually_exclusive() {
-        let mut s = Scheduler::new(AdmissionPolicy::single()).unwrap();
+    fn local_check_and_agents_are_mutually_exclusive() -> io::Result<()> {
+        let mut s = Scheduler::new(AdmissionPolicy::single())?;
         assert!(s.try_begin_check());
         assert!(!s.try_begin_check());
         assert_eq!(
-            s.admit(1, "/profiles/a".into()).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            s.admit(1, "/profiles/a".into())
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
         );
         s.finish_check();
-        s.admit(1, "/profiles/a".into()).unwrap();
+        s.admit(1, "/profiles/a".into())?;
         assert!(!s.try_begin_check());
         s.release(1);
         assert!(s.try_begin_check());
         s.finish_check();
+        Ok(())
     }
 
     #[test]
-    fn rejects_profile_reuse_and_unbounded_parallel_config() {
+    fn rejects_profile_reuse_and_unbounded_parallel_config() -> io::Result<()> {
         let mut s = Scheduler::new(AdmissionPolicy {
             max_parallel: 4,
             memory_mib_per_task: 256,
             total_memory_mib: 4096,
-        })
-        .unwrap();
-        s.admit(1, "/profiles/a".into()).unwrap();
+        })?;
+        s.admit(1, "/profiles/a".into())?;
         assert_eq!(
-            s.admit(2, "/profiles/a".into()).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
+            s.admit(2, "/profiles/a".into())
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
         );
         assert!(Scheduler::new(AdmissionPolicy {
             max_parallel: 4,
@@ -235,5 +235,6 @@ mod tests {
             total_memory_mib: 0
         })
         .is_err());
+        Ok(())
     }
 }
