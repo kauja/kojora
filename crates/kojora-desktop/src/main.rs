@@ -4,6 +4,7 @@
 mod actions;
 mod output;
 mod overview;
+mod task_list;
 
 use actions::{ActionOutcome, Actions};
 use eframe::egui;
@@ -22,11 +23,13 @@ use std::process::ExitCode;
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
+use task_list::TaskList;
 
 const COLOR_ACCENT: egui::Color32 = egui::Color32::from_rgb(114, 184, 255);
 const COLOR_SUCCESS: egui::Color32 = egui::Color32::from_rgb(112, 215, 160);
 const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(250, 133, 130);
 const WORKER_RETRY_DELAY: Duration = Duration::from_millis(1500);
+const CONVERSATION_PAGE_SIZE: usize = 60;
 
 struct WorkerStartup {
     socket: PathBuf,
@@ -109,6 +112,9 @@ struct DesktopApp {
     selected_task: Option<u64>,
     inspector_output: InspectorOutput,
     history_page: usize,
+    scroll_to_task: Option<u64>,
+    show_all_tasks: bool,
+    task_list: TaskList,
     outputs: OutputReads,
     adding_bot: bool,
     new_bot_name: String,
@@ -152,6 +158,9 @@ impl DesktopApp {
             selected_task: None,
             inspector_output: InspectorOutput::default(),
             history_page: 0,
+            scroll_to_task: None,
+            show_all_tasks: false,
+            task_list: TaskList::default(),
             outputs: OutputReads::default(),
             adding_bot: false,
             new_bot_name: String::new(),
@@ -180,6 +189,20 @@ impl DesktopApp {
         }
     }
 
+    fn open_task_conversation(&mut self, state: &StudioState, task: &TaskRecord) {
+        self.selected_bot = Some(task.bot_id);
+        self.history_page = state
+            .tasks
+            .iter()
+            .rev()
+            .filter(|other| other.bot_id == task.bot_id)
+            .position(|other| other.id == task.id)
+            .map_or(0, |position| position / CONVERSATION_PAGE_SIZE);
+        self.scroll_to_task = Some(task.id);
+        self.show_all_tasks = false;
+        self.edit_mode = false;
+    }
+
     fn start_action(
         &mut self,
         ctx: &egui::Context,
@@ -206,6 +229,7 @@ impl DesktopApp {
         match result {
             Ok(ActionOutcome::BotCreated(id)) => {
                 self.selected_bot = Some(id);
+                self.show_all_tasks = false;
                 self.select_task(None);
                 self.history_page = 0;
                 self.adding_bot = false;
@@ -272,6 +296,13 @@ impl DesktopApp {
                 .small(),
         );
         ui.add_space(14.0);
+        if ui
+            .selectable_label(self.show_all_tasks, "All tasks")
+            .clicked()
+        {
+            self.show_all_tasks = true;
+        }
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.strong("Bots");
             if ui.small_button("+ New").clicked() {
@@ -287,10 +318,11 @@ impl DesktopApp {
             .max_height(list_height)
             .show(ui, |ui| {
                 for bot in &state.bots {
-                    let selected = self.selected_bot == Some(bot.id);
+                    let selected = !self.show_all_tasks && self.selected_bot == Some(bot.id);
                     let label = format!("◉  {}", bot.name);
                     if ui.selectable_label(selected, label).clicked() {
                         self.selected_bot = Some(bot.id);
+                        self.show_all_tasks = false;
                         self.select_task(None);
                         self.history_page = 0;
                         self.edit_mode = false;
@@ -349,10 +381,13 @@ impl DesktopApp {
         ui.horizontal(|ui| {
             ui.heading("Studio");
             ui.separator();
-            let label = self
-                .selected_bot
-                .and_then(|id| state.bots.iter().find(|bot| bot.id == id))
-                .map_or("Select a Bot", |bot| bot.name.as_str());
+            let label = if self.show_all_tasks {
+                "All tasks"
+            } else {
+                self.selected_bot
+                    .and_then(|id| state.bots.iter().find(|bot| bot.id == id))
+                    .map_or("Select a Bot", |bot| bot.name.as_str())
+            };
             ui.label(label);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let stop_target = status
@@ -433,7 +468,7 @@ impl DesktopApp {
             .filter(|task| task.bot_id == bot_id)
             .collect();
 
-        let max_page = tasks.len().saturating_sub(1) / 60;
+        let max_page = tasks.len().saturating_sub(1) / CONVERSATION_PAGE_SIZE;
         self.history_page = self.history_page.min(max_page);
         ui.horizontal(|ui| {
             if ui
@@ -454,8 +489,11 @@ impl DesktopApp {
                 self.history_page += 1;
             }
         });
-        let end = tasks.len().saturating_sub(self.history_page * 60);
-        let page = &tasks[end.saturating_sub(60)..end];
+        let end = tasks
+            .len()
+            .saturating_sub(self.history_page * CONVERSATION_PAGE_SIZE);
+        let page = &tasks[end.saturating_sub(CONVERSATION_PAGE_SIZE)..end];
+        let scroll_to_task = self.scroll_to_task.take();
 
         egui::ScrollArea::vertical()
             .id_salt(("conversation", self.history_page))
@@ -471,7 +509,7 @@ impl DesktopApp {
                 }
                 for task in page {
                     let selected = self.selected_task == Some(task.id);
-                    ui.group(|ui| {
+                    let card = ui.group(|ui| {
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(selected, format!("Task #{}", task.id))
@@ -519,6 +557,9 @@ impl DesktopApp {
                             );
                         }
                     });
+                    if scroll_to_task == Some(task.id) {
+                        card.response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     ui.add_space(10.0);
                 }
             });
@@ -557,6 +598,12 @@ impl DesktopApp {
         };
         ui.strong(format!("Task #{}", task.id));
         status_label(ui, task.status);
+        if self.show_all_tasks
+            && state.bots.iter().any(|bot| bot.id == task.bot_id)
+            && ui.small_button("Open bot conversation").clicked()
+        {
+            self.open_task_conversation(state, task);
+        }
         let mut selected_check = None;
         if let Some(run) = state.runs.iter().find(|run| run.id == task.run_id) {
             ui.add_space(8.0);
@@ -972,18 +1019,28 @@ impl eframe::App for DesktopApp {
             .min_width(260.0)
             .show(ctx, |ui| self.inspector(ui, &view));
 
-        egui::TopBottomPanel::bottom("composer")
-            .resizable(false)
-            .min_height(130.0)
-            .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.add_enabled_ui(!self.confirm_edit && !self.actions.is_busy(), |ui| {
-                    self.composer(ui, state, status)
+        if !self.show_all_tasks {
+            egui::TopBottomPanel::bottom("composer")
+                .resizable(false)
+                .min_height(130.0)
+                .show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(!self.confirm_edit && !self.actions.is_busy(), |ui| {
+                        self.composer(ui, state, status)
+                    });
+                    ui.add_space(7.0);
                 });
-                ui.add_space(7.0);
-            });
+        }
 
-        egui::CentralPanel::default().show(ctx, |ui| self.conversation(ui, state, status));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.show_all_tasks {
+                if let Some(task) = self.task_list.show(ui, state, self.selected_task) {
+                    self.select_task(Some(task));
+                }
+            } else {
+                self.conversation(ui, state, status);
+            }
+        });
 
         if self.confirm_edit {
             let modal = egui::Modal::new(egui::Id::new("confirm-isolated-edit")).show(ctx, |ui| {
@@ -1204,6 +1261,34 @@ mod tests {
             ..StudioState::default()
         };
         (status, state)
+    }
+
+    #[test]
+    fn opening_an_older_task_in_conversation_selects_its_bot_and_page() {
+        let (_, mut state) = edit_inspector_fixture();
+        let oldest = state.tasks[0].clone();
+        for id in 10..(10 + CONVERSATION_PAGE_SIZE as u64) {
+            state.tasks.push(TaskRecord {
+                id,
+                ..oldest.clone()
+            });
+        }
+        state.tasks.push(TaskRecord {
+            id: 99,
+            bot_id: 90,
+            ..oldest.clone()
+        });
+        let mut app = DesktopApp::new(LaunchTarget::Worker(PathBuf::new()));
+        app.show_all_tasks = true;
+        app.select_task(Some(oldest.id));
+
+        app.open_task_conversation(&state, &oldest);
+
+        assert!(!app.show_all_tasks);
+        assert_eq!(app.selected_bot, Some(oldest.bot_id));
+        assert_eq!(app.selected_task, Some(oldest.id));
+        assert_eq!(app.history_page, 1);
+        assert_eq!(app.scroll_to_task, Some(oldest.id));
     }
 
     #[test]

@@ -45,6 +45,11 @@ bounded stdout/stderr and raw JSONL inspection. It defaults to read-only.
 Selecting **Allow edits in a separate Git worktree** requires an additional
 confirmation before workspace-write agent execution.
 
+Open **All tasks** in the sidebar to review recent work across bots. Search by
+prompt, bot name, or task ID, and filter by status. Select a task to inspect its
+output, checks, and any worktree diff. **Open bot conversation** opens the
+history page containing the selected task.
+
 ## Persistence and resource boundaries
 
 The GUI uses the headless `kojora-studio` crate. The state file contains
