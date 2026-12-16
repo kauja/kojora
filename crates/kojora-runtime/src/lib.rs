@@ -319,7 +319,7 @@ impl LocalExecutor<'_> {
                     if cancellation.is_some() {
                         record_cleanup_error(
                             &mut error,
-                            signal_group(&child, Signal::KILL),
+                            kill_child_group(&child),
                             "could not stop process group",
                         );
                     }
@@ -436,7 +436,7 @@ fn wait_child(
                 // accidentally signalling a different process group.
                 signal_group(child, Signal::TERM)?;
                 thread::sleep(Duration::from_millis(200));
-                signal_group(child, Signal::KILL)?;
+                kill_child_group(child)?;
             }
             #[cfg(not(unix))]
             {
@@ -455,6 +455,12 @@ fn wait_child(
         }
         thread::sleep(CANCELLATION_POLL_INTERVAL);
     }
+}
+
+#[cfg(unix)]
+/// Stop the dedicated process group of an unreaped child. The caller must reap the child.
+pub fn kill_child_group(child: &Child) -> io::Result<()> {
+    signal_group(child, Signal::KILL)
 }
 
 #[cfg(unix)]
