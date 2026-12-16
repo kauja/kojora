@@ -50,6 +50,11 @@ prompt, bot name, or task ID, and filter by status. Select a task to inspect its
 output, checks, and any worktree diff. **Open bot conversation** opens the
 history page containing the selected task.
 
+Choose **New task** from **All tasks** to send work directly to a bot. The
+composer shows the destination, and each bot keeps its own draft while Studio
+is open. Closing the composer keeps the draft. Select the isolated edit option
+and confirm the target bot before sending a task that can change files.
+
 ## Persistence and resource boundaries
 
 The GUI uses the headless `kojora-studio` crate. The state file contains

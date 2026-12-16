@@ -52,7 +52,7 @@ impl TaskList {
         if tasks.is_empty() {
             ui.add_space(8.0);
             ui.label(if state.tasks.is_empty() {
-                "No tasks yet. Choose or create a bot to start a task."
+                "No tasks yet."
             } else {
                 "No tasks match. Change the search or status filter."
             });

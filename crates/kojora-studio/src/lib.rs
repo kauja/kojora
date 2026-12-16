@@ -38,7 +38,8 @@ const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const RUN_COMPLETION_FIELDS_BYTES: usize = 512;
 // Room for the worktree suffix, device and inode numbers, and creation time.
 const WORKTREE_IDENTITY_FIELDS_BYTES: usize = 256;
-const MAX_PROMPT_BYTES: usize = 32 * 1024;
+/// Maximum UTF-8 size of a task prompt, measured in bytes.
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_LOG_TAIL_BYTES: usize = 32 * 1024;
 const MAX_AGENT_LOG_SCAN_BYTES: usize = 256 * 1024;
 const WORKTREE_PREVIEW_TIMEOUT: Duration = Duration::from_secs(8);
