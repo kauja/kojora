@@ -9,9 +9,11 @@ use crate::{AgentMode, AgentOutput, AgentProvider, Studio, StudioState, WORKTREE
 use kojora_runtime::ProcessLimits;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -135,6 +137,71 @@ fn decode_error(name: &str, message: String) -> io::Error {
     io::Error::new(kind, message)
 }
 
+fn wait_socket_ready(
+    socket: &impl AsFd,
+    interest: PollFlags,
+    deadline: Instant,
+    timeout_message: &'static str,
+) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message));
+        }
+        let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+        let mut fds = [PollFd::new(socket, interest)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) if Instant::now() >= deadline => continue,
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn connect_worker_socket(path: &Path) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let address = SocketAddrUnix::new(path)?;
+    #[cfg(target_os = "linux")]
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        net::SocketFlags::CLOEXEC | net::SocketFlags::NONBLOCK,
+        None,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let socket = {
+        let socket = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+        rustix::io::ioctl_fionbio(&socket, true)?;
+        socket
+    };
+    #[cfg(target_vendor = "apple")]
+    net::sockopt::set_socket_nosigpipe(&socket, true)?;
+
+    match net::connect(&socket, &address) {
+        Ok(()) => {}
+        Err(Errno::INPROGRESS | Errno::INTR) => {
+            wait_socket_ready(
+                &socket,
+                PollFlags::OUT,
+                deadline,
+                "worker IPC socket connection timed out",
+            )?;
+            net::sockopt::socket_error(&socket)??;
+        }
+        Err(Errno::AGAIN) => {
+            // A full Unix backlog has no pending connection to wait for.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "worker IPC socket connection backlog is full",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(UnixStream::from(socket))
+}
+
 struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
@@ -156,21 +223,12 @@ impl<'a> DeadlineStream<'a> {
         mut operation: impl FnMut(&mut UnixStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
         loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "worker IPC frame timed out",
-                ));
-            }
-            let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
-            let mut fds = [PollFd::new(&*self.stream, interest)];
-            match poll(&mut fds, Some(&timeout)) {
-                Ok(0) | Err(Errno::INTR) => continue,
-                Ok(_) if Instant::now() >= self.deadline => continue,
-                Ok(_) => {}
-                Err(error) => return Err(error.into()),
-            }
+            wait_socket_ready(
+                &*self.stream,
+                interest,
+                self.deadline,
+                "worker IPC frame timed out",
+            )?;
             match operation(self.stream) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                 result => return result,
@@ -521,12 +579,15 @@ fn remove_stale_socket(socket: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    match UnixStream::connect(socket) {
+    match connect_worker_socket(socket) {
         Ok(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "an active listener is using worker.sock",
             ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, error));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
@@ -609,7 +670,7 @@ impl WorkerClient {
     }
 
     fn request(&self, request: Request) -> io::Result<Response> {
-        let mut stream = UnixStream::connect(&self.socket)?;
+        let mut stream = connect_worker_socket(&self.socket)?;
         let reply_timeout = if matches!(request, Request::Diff { .. }) {
             WORKTREE_PREVIEW_TIMEOUT + FRAME_TIMEOUT
         } else {
@@ -1128,6 +1189,67 @@ mod tests {
         drop(checks);
         drop(studio);
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_connection_backlog_returns_a_busy_error() -> io::Result<()> {
+        use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use std::sync::mpsc;
+
+        let root = test_root()?;
+        let socket = root.join("worker.sock");
+        let listener = UnixListener::bind(&socket)?;
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+        net::listen(&listener, 1)?;
+        let address = SocketAddrUnix::new(&socket)?;
+        let mut clients = Vec::new();
+        let mut full = false;
+        for _ in 0..8 {
+            let client = net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+                None,
+            )?;
+            match net::connect(&client, &address) {
+                Ok(()) => clients.push(client),
+                Err(Errno::AGAIN) => {
+                    full = true;
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        assert!(full, "the fixture did not fill the listener backlog");
+
+        let (completed, result) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let connection = WorkerClient::connect(&socket);
+            let stale_check = remove_stale_socket(&socket);
+            completed.send((connection, stale_check))
+        });
+        let while_full = result.recv_timeout(Duration::from_secs(1));
+        drop(listener);
+        drop(clients);
+        client
+            .join()
+            .map_err(|_| io::Error::other("client thread panicked"))?
+            .map_err(io::Error::other)?;
+        let socket_preserved = root.join("worker.sock").exists();
+        fs::remove_dir_all(root)?;
+
+        let (connection, stale_check) = while_full.map_err(io::Error::other)?;
+        assert_eq!(
+            connection.err().map(|error| error.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(
+            stale_check.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(socket_preserved);
+        Ok(())
     }
 
     #[test]
