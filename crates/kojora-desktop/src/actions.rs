@@ -6,7 +6,7 @@ use std::thread;
 #[derive(Debug)]
 pub(super) enum ActionOutcome {
     BotCreated(u64),
-    TaskStarted(u64),
+    TaskStarted { task_id: u64, bot_id: u64 },
     Notice(String),
 }
 
@@ -76,14 +76,20 @@ mod tests {
         actions.start(&ctx, "Could not submit", move || {
             gate.recv_timeout(Duration::from_secs(5))
                 .map_err(io::Error::other)?;
-            Ok(ActionOutcome::TaskStarted(42))
+            Ok(ActionOutcome::TaskStarted {
+                task_id: 42,
+                bot_id: 1,
+            })
         })?;
         for _ in 0..10 {
             assert!(actions.poll().is_none());
             assert!(actions.is_busy());
         }
         let second = actions.start(&ctx, "Could not submit", || {
-            Ok(ActionOutcome::TaskStarted(99))
+            Ok(ActionOutcome::TaskStarted {
+                task_id: 99,
+                bot_id: 2,
+            })
         });
         assert_eq!(
             second.err().map(|error| error.kind()),
@@ -97,7 +103,13 @@ mod tests {
             }
             result
         });
-        assert!(matches!(result, Some(Ok(ActionOutcome::TaskStarted(42)))));
+        assert!(matches!(
+            result,
+            Some(Ok(ActionOutcome::TaskStarted {
+                task_id: 42,
+                bot_id: 1
+            }))
+        ));
         assert!(!actions.is_busy());
         assert!(actions.poll().is_none());
         Ok(())

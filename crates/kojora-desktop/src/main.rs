@@ -12,10 +12,11 @@ use kojora_studio::{
     checks::{CheckKind, CheckStatus, HookPhase},
     default_data_dir,
     worker::{StudioConnection, WorkerStatus},
-    AgentMode, AgentOutput, AgentProvider, StudioState, TaskRecord, TaskStatus,
+    AgentMode, AgentOutput, AgentProvider, StudioState, TaskRecord, TaskStatus, MAX_PROMPT_BYTES,
 };
 use output::{OutputArea, OutputReads, OutputSource};
 use overview::{OverviewRefresh, StudioOverview};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -30,6 +31,7 @@ const COLOR_SUCCESS: egui::Color32 = egui::Color32::from_rgb(112, 215, 160);
 const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(250, 133, 130);
 const WORKER_RETRY_DELAY: Duration = Duration::from_millis(1500);
 const CONVERSATION_PAGE_SIZE: usize = 60;
+const MAX_OPEN_DRAFTS: usize = 32;
 
 struct WorkerStartup {
     socket: PathBuf,
@@ -121,7 +123,9 @@ struct DesktopApp {
     new_workspace: String,
     new_provider: AgentProvider,
     new_profile: String,
-    prompt: String,
+    drafts: BTreeMap<u64, String>,
+    task_composer_open: bool,
+    focus_prompt: bool,
     notice: String,
     show_stderr: bool,
     show_raw_events: bool,
@@ -170,7 +174,9 @@ impl DesktopApp {
                 .into_owned(),
             new_provider: AgentProvider::default(),
             new_profile: String::new(),
-            prompt: String::new(),
+            drafts: BTreeMap::new(),
+            task_composer_open: false,
+            focus_prompt: false,
             notice: String::new(),
             show_stderr: false,
             show_raw_events: false,
@@ -200,6 +206,7 @@ impl DesktopApp {
             .map_or(0, |position| position / CONVERSATION_PAGE_SIZE);
         self.scroll_to_task = Some(task.id);
         self.show_all_tasks = false;
+        self.task_composer_open = false;
         self.edit_mode = false;
     }
 
@@ -230,6 +237,7 @@ impl DesktopApp {
             Ok(ActionOutcome::BotCreated(id)) => {
                 self.selected_bot = Some(id);
                 self.show_all_tasks = false;
+                self.task_composer_open = false;
                 self.select_task(None);
                 self.history_page = 0;
                 self.adding_bot = false;
@@ -238,10 +246,11 @@ impl DesktopApp {
                 self.edit_mode = false;
                 self.notice = "Bot created.".into();
             }
-            Ok(ActionOutcome::TaskStarted(task_id)) => {
+            Ok(ActionOutcome::TaskStarted { task_id, bot_id }) => {
                 self.select_task(Some(task_id));
                 self.notice = format!("Task #{task_id} started.");
-                self.prompt.clear();
+                self.drafts.remove(&bot_id);
+                self.task_composer_open = false;
             }
             Ok(ActionOutcome::Notice(message)) | Err(message) => self.notice = message,
         }
@@ -274,7 +283,9 @@ impl DesktopApp {
         } else {
             AgentMode::Inspect
         };
-        let prompt = self.prompt.clone();
+        let Some(prompt) = self.drafts.get(&bot_id).cloned() else {
+            return;
+        };
         self.start_action(
             ctx,
             "Submitting task…",
@@ -282,7 +293,7 @@ impl DesktopApp {
             move |studio| {
                 studio
                     .submit_with_mode(bot_id, &prompt, mode)
-                    .map(ActionOutcome::TaskStarted)
+                    .map(|task_id| ActionOutcome::TaskStarted { task_id, bot_id })
             },
         );
     }
@@ -323,6 +334,7 @@ impl DesktopApp {
                     if ui.selectable_label(selected, label).clicked() {
                         self.selected_bot = Some(bot.id);
                         self.show_all_tasks = false;
+                        self.task_composer_open = false;
                         self.select_task(None);
                         self.history_page = 0;
                         self.edit_mode = false;
@@ -866,11 +878,55 @@ impl DesktopApp {
     }
 
     fn composer(&mut self, ui: &mut egui::Ui, state: &StudioState, status: &WorkerStatus) {
-        let provider = state
+        if self.show_all_tasks {
+            let previous_bot = self.selected_bot;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Send to");
+                let destination = state
+                    .bots
+                    .iter()
+                    .find(|bot| Some(bot.id) == self.selected_bot);
+                egui::ComboBox::from_id_salt("task-destination")
+                    .selected_text(destination.map_or_else(
+                        || "Choose a bot".to_owned(),
+                        |bot| format!("{} · #{}", bot.name, bot.id),
+                    ))
+                    .show_ui(ui, |ui| {
+                        for bot in &state.bots {
+                            ui.selectable_value(
+                                &mut self.selected_bot,
+                                Some(bot.id),
+                                format!("{} · #{}", bot.name, bot.id),
+                            );
+                        }
+                    });
+                if ui.small_button("Close composer").clicked() {
+                    self.task_composer_open = false;
+                    self.edit_mode = false;
+                }
+            });
+            if previous_bot != self.selected_bot {
+                self.edit_mode = false;
+            }
+            if !self.task_composer_open {
+                return;
+            }
+        }
+        let Some(bot) = state
             .bots
             .iter()
             .find(|bot| Some(bot.id) == self.selected_bot)
-            .map_or(AgentProvider::default(), |bot| bot.provider);
+        else {
+            return;
+        };
+        let bot_id = bot.id;
+        let provider = bot.provider;
+        if self.show_all_tasks {
+            ui.add(
+                egui::Label::new(egui::RichText::new(bot.workspace.display().to_string()).weak())
+                    .truncate(),
+            );
+        }
         let supports_edits = provider.edit_adapter().is_some();
         if !supports_edits {
             self.edit_mode = false;
@@ -900,16 +956,39 @@ impl DesktopApp {
                 "Requires a trusted Git repository. Changes stay in Studio's worktree until reviewed.",
             );
         }
-        let edit = egui::TextEdit::multiline(&mut self.prompt)
-            .hint_text("Ask the agent to inspect your project or explain an issue…")
-            .desired_rows(3);
-        ui.add_enabled(self.selected_bot.is_some(), edit);
+        if self.drafts.len() >= MAX_OPEN_DRAFTS && !self.drafts.contains_key(&bot_id) {
+            ui.label("Send or clear an existing draft to start another.");
+            return;
+        }
+        let draft = self.drafts.entry(bot_id).or_default();
+        let editor = ui.add(
+            egui::TextEdit::multiline(draft)
+                .id_salt(("task-prompt", bot_id))
+                .hint_text("Describe the work and how to tell when it is done…")
+                .char_limit(MAX_PROMPT_BYTES)
+                .desired_width(f32::INFINITY)
+                .desired_rows(3),
+        );
+        if std::mem::take(&mut self.focus_prompt) {
+            editor.request_focus();
+        }
+        let has_prompt = !draft.trim().is_empty();
+        let prompt_fits = draft.len() <= MAX_PROMPT_BYTES;
+        if draft.is_empty() {
+            self.drafts.remove(&bot_id);
+        }
+        if !prompt_fits {
+            ui.colored_label(
+                COLOR_ERROR,
+                "Shorten the task description to 32 KiB or less.",
+            );
+        }
         ui.horizontal(|ui| {
             let ready = !self.confirm_edit
                 && !self.actions.is_busy()
                 && slots_available
-                && self.selected_bot.is_some()
-                && !self.prompt.trim().is_empty();
+                && has_prompt
+                && prompt_fits;
             let shortcut =
                 ui.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter));
             if (ui
@@ -1034,6 +1113,28 @@ impl eframe::App for DesktopApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.show_all_tasks {
+                if self.task_composer_open {
+                    ui.group(|ui| {
+                        ui.add_enabled_ui(!self.confirm_edit && !self.actions.is_busy(), |ui| {
+                            self.composer(ui, state, status);
+                        });
+                    });
+                    ui.add_space(8.0);
+                } else if state.bots.is_empty() {
+                    if ui
+                        .add_enabled(!self.actions.is_busy(), egui::Button::new("Create a bot"))
+                        .clicked()
+                    {
+                        self.adding_bot = true;
+                    }
+                } else if ui
+                    .add_enabled(!self.actions.is_busy(), egui::Button::new("New task"))
+                    .clicked()
+                {
+                    self.task_composer_open = true;
+                    self.focus_prompt = true;
+                    self.edit_mode = false;
+                }
                 if let Some(task) = self.task_list.show(ui, state, self.selected_task) {
                     self.select_task(Some(task));
                 }
@@ -1045,6 +1146,13 @@ impl eframe::App for DesktopApp {
         if self.confirm_edit {
             let modal = egui::Modal::new(egui::Id::new("confirm-isolated-edit")).show(ctx, |ui| {
                 ui.heading("Confirm isolated edit run");
+                if let Some(bot) = state
+                    .bots
+                    .iter()
+                    .find(|bot| Some(bot.id) == self.selected_bot)
+                {
+                    ui.label(format!("Send to {} · #{}", bot.name, bot.id));
+                }
                 ui.label("Codex may change files inside a separate detached Git worktree.");
                 ui.label("This must be a trusted project. No automatic commit, push or merge.");
                 ui.colored_label(
@@ -1289,6 +1397,43 @@ mod tests {
         assert_eq!(app.selected_task, Some(oldest.id));
         assert_eq!(app.history_page, 1);
         assert_eq!(app.scroll_to_task, Some(oldest.id));
+    }
+
+    #[test]
+    fn switching_bots_keeps_unsent_text_with_its_destination() {
+        let (status, mut state) = edit_inspector_fixture();
+        state.bots = [(1, "Product"), (2, "Engineering")]
+            .into_iter()
+            .map(|(id, name)| kojora_studio::BotRecord {
+                id,
+                name: name.into(),
+                workspace: PathBuf::new(),
+                profile_dir: PathBuf::new(),
+                provider: AgentProvider::default(),
+            })
+            .collect();
+        let mut app = DesktopApp::new(LaunchTarget::Worker(PathBuf::new()));
+        app.drafts.insert(1, "Product acceptance criteria".into());
+        app.drafts
+            .insert(2, "Engineering implementation notes".into());
+        let context = egui::Context::default();
+        let mut render = |bot_id| {
+            app.selected_bot = Some(bot_id);
+            context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.composer(ui, &state, &status));
+            })
+        };
+        let displays = |frame: &egui::FullOutput, expected: &str| {
+            frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+            })
+        };
+        let engineering = render(2);
+        assert!(displays(&engineering, "Engineering implementation notes"));
+        assert!(!displays(&engineering, "Product acceptance criteria"));
+        let product = render(1);
+        assert!(displays(&product, "Product acceptance criteria"));
+        assert!(!displays(&product, "Engineering implementation notes"));
     }
 
     #[test]
