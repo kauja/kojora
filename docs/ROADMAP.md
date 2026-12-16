@@ -2,6 +2,21 @@
 
 Milestones are capability targets, not release-date promises.
 
+## Orca capability baseline
+
+Use these workflows to track progress toward the published Orca feature set.
+Validate the workflows from the interfaces developers and product teams use
+directly. [Orca feature reference](https://github.com/stablyai/orca/blob/72241142f1f88813950622a3bab4aca934ae8d19/README.md#features)
+
+| Workflow | Available in Kojora | Remaining work |
+| --- | --- | --- |
+| Triage and handoff | Searchable task list across bots with status filters and run details | GitHub and Linear issue intake, Slack requests, review assignment, and linking a tested PR back to its request |
+| Agent sessions | Codex and Claude Code adapters with isolated profiles and live output | Resumable chat, interactive terminals, and switching between chat and terminal with context intact |
+| Parallel and remote work | Detached worktrees, local Worker reconnect, and bounded parallel admission | Task decomposition and coordination, authenticated SSH and cloud Worker control, and recovery across restarts |
+| Review and delivery | Read-only diff preview and central check results | Line annotations, feedback to an agent, and explicit commit, push, PR, and failed-check workflows |
+| Workspace tools | Native Studio and headless execution commands | Split workspaces, editor and browser tooling, file and artifact previews, and full CLI control |
+| Automation and extensions | Configured local check hooks | Scheduled and event-driven bots, mobile notifications and review, provider usage visibility, and an extension workflow |
+
 ## Bootstrap (current)
 
 - [x] Public-facing project vision and basic architecture sketch
